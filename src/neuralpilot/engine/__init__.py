@@ -3,6 +3,10 @@
 Planned modules, in pipeline order:
 
 - ``loader.py``              CSV decoding, delimiter sniffing, numeric coercion.
+- ``profiling.py``           column roles, missing/cardinality counts, meta-features.
+- ``target_detection.py``    preliminary target ranking (not the final decision).
+- ``data_quality.py``        missingness, duplicates, imbalance, identifiers, leakage.
+- ``dataset_metadata.py``    the agent-facing metadata object built from the four.
 - ``splits.py``              holdout (stratified/random/group/time), CV splitter,
                              HPO subsampling.
 - ``preprocessing.py``       encoder/scaler construction and parameter validation.

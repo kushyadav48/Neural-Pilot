@@ -122,6 +122,35 @@ MAX_ROWS = _env_int("NEURALPILOT_MAX_ROWS", 2_000_000)
 MAX_COLS = _env_int("NEURALPILOT_MAX_COLS", 500)
 NUMERIC_COERCION_MIN_SHARE = 0.95  # share of non-null values that must parse as numbers
 
+# --- CSV ingestion and profiling (Phase 2) ---
+# Tried in order; UTF-8 comes first and Latin-1 is the never-failing last resort.
+CSV_ENCODINGS = ("utf-8", "cp1252", "latin-1")
+CSV_DELIMITERS = (",", ";", "\t", "|")
+CSV_SNIFF_BYTES = 65_536
+# Row widths are validated on this many rows; pandas reports what remains.
+CSV_MALFORMED_SCAN_ROWS = 5_000
+# Missing-value tokens in addition to pandas' own defaults.
+NA_TOKENS = ("", "?", "n.a.", "N.A.")
+MIN_DATASET_COLUMNS = 2
+# A string column with many mostly distinct values is free text, not a category.
+FREE_TEXT_MIN_UNIQUE = 50
+FREE_TEXT_MIN_UNIQUE_RATIO = 0.5
+# Categorical columns this wide are expensive to one-hot encode.
+HIGH_CARDINALITY_MIN_UNIQUE = 20
+# Deterministic head sample used to recognise string timestamps.
+DATETIME_SAMPLE_ROWS = 1_000
+DATETIME_PARSE_MIN_SHARE = 0.95
+# A raw feature this correlated with a numeric target is a copy, not a signal.
+LEAKAGE_CORRELATION_THRESHOLD = 0.999
+# Data-quality warning thresholds.
+MISSING_COLUMN_WARN_PCT = 20.0
+DUPLICATE_WARN_PCT = 1.0
+
+# --- Preliminary target detection (Phase 2) ---
+# Above this cardinality a numeric column reads as a regression target.
+TARGET_MAX_CLASSES = 50
+TARGET_CONFIDENCE_MARGIN = 0.15  # lead over the runner-up needed for confidence
+
 # --- Column profiling and leakage (audit G2) ---
 ID_UNIQUE_RATIO = 0.95
 LEAKAGE_ACTION = os.environ.get("NEURALPILOT_LEAKAGE_ACTION", "drop")  # "drop" or "warn"

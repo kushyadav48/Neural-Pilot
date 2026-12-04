@@ -27,9 +27,17 @@ low. The complete architecture, module inventory, contracts, UI design and depen
 analysed and documented, the skeleton, dependency configuration, virtual environment and test
 harness exist, and the foundations are implemented — centralised `config.py`, the Pydantic
 contracts in `schemas.py`, dataset meta-features, run state (`graph/state.py`), provenance
-metadata, the shared exception hierarchy (`errors.py`) and structured logging. The engine,
-agents, graph nodes and web UI follow in later phases, so `uv run neuralpilot` starts the
-server only once the web layer exists.
+metadata, the shared exception hierarchy (`errors.py`) and structured logging.
+
+**Phase 2 — dataset intelligence and profiling.** CSV ingestion (`engine/loader.py`) validates
+encodings, delimiters, headers, row widths and size limits; profiling
+(`engine/profiling.py`) measures column roles, missingness and cardinality and produces the
+reference meta-features `[n_rows, n_cols, n_classes, missing_pct, categorical_ratio]`;
+`engine/target_detection.py` ranks preliminary targets; `engine/data_quality.py` finds
+missingness, duplicates, imbalance, identifiers, high-cardinality categoricals and suspected
+leakage; and `engine/dataset_metadata.py` assembles the JSON-safe metadata the agents read
+(never raw rows). Registry, verification, scoring, splits and the execution engine follow in
+later phases, so `uv run neuralpilot` starts the server only once the web layer exists.
 
 ## Prerequisites
 
@@ -97,7 +105,8 @@ src/neuralpilot/
   provenance.py     code and library versions recorded with every run
   __init__.py       console entry point, logging configuration (text or JSON)
   agents/           the LLM reasoning steps (requirement, planning, reflection)
-  engine/           deterministic execution: loader, splits, preprocessing, HPO,
+  engine/           deterministic execution: loader, profiling, target detection,
+                    data quality, dataset metadata, splits, preprocessing, HPO,
                     training, evaluation, explainability, tracking, runner
   graph/            run state; LangGraph orchestration and deterministic decisions
   knowledge/        documentation RAG (ingest, store, retrieve)
