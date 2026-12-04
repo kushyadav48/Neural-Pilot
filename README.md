@@ -36,8 +36,18 @@ reference meta-features `[n_rows, n_cols, n_classes, missing_pct, categorical_ra
 `engine/target_detection.py` ranks preliminary targets; `engine/data_quality.py` finds
 missingness, duplicates, imbalance, identifiers, high-cardinality categoricals and suspected
 leakage; and `engine/dataset_metadata.py` assembles the JSON-safe metadata the agents read
-(never raw rows). Registry, verification, scoring, splits and the execution engine follow in
-later phases, so `uv run neuralpilot` starts the server only once the web layer exists.
+(never raw rows).
+
+**Phase 3 — component registry and plan verification.** `registry.py` holds the trusted
+components the planner may name (two encoders, three scalers, six model families, three tuners
+and three feature-engineering steps) with their parameters, and resolves anything unregistered
+through fixed per-category fallbacks, recording `{requested, selected, reason}`. `verification.py`
+checks a plan against the dataset before execution — target existence and values, task
+compatibility, target missingness, parameter validity — and warns about class imbalance, an
+excessive feature-to-row ratio, fallbacks and skipped feature-engineering steps. Both are pure
+functions of the plan and the data; neither calls an LLM. Scoring, splits and the execution
+engine follow in later phases, so `uv run neuralpilot` starts the server only once the web layer
+exists.
 
 ## Prerequisites
 
@@ -103,6 +113,8 @@ src/neuralpilot/
   errors.py         shared exception hierarchy for the documented failure modes
   meta_features.py  dataset meta-features and the safe column summary
   provenance.py     code and library versions recorded with every run
+  registry.py       trusted components, parameter rules and deterministic fallbacks
+  verification.py   pre-execution plan checks (deterministic, no LLM)
   __init__.py       console entry point, logging configuration (text or JSON)
   agents/           the LLM reasoning steps (requirement, planning, reflection)
   engine/           deterministic execution: loader, profiling, target detection,

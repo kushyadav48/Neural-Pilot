@@ -73,6 +73,8 @@ WEIGHT_CONFIDENCE_THRESHOLD = 0.7 #  What to prioritize
 CLASS_IMBALANCE_WARN_RATIO = 8.0
 FEATURE_TO_ROW_WARN_RATIO = 0.1  # n_features > n_rows / 10
 TARGET_MISSING_BLOCK_PCT = 70.0
+# Encoder fallback: at or below this cardinality an ordinal encoding is used.
+ENCODER_ORDINAL_MAX_CARDINALITY = 10
 
 # --- Multi-objective validation (§4.4) ---
 # These are configured scores (domain/design assumption), not values calculated from the dataset.
