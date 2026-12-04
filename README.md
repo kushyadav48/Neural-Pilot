@@ -23,11 +23,13 @@ low. The complete architecture, module inventory, contracts, UI design and depen
 
 ## Implementation status
 
-**Phase 0 — repository analysis and foundation.** The reference project has been analysed and
-documented; the project skeleton, dependency configuration, virtual environment, logging and
-test harness are in place. The runtime modules (schemas, engine, agents, graph, web UI) are
-implemented in the following phases and are not part of this phase, so `uv run neuralpilot`
-starts the server only once the web layer exists.
+**Phase 1 — core architecture and data contracts.** Phases 0–1 are in place: the reference is
+analysed and documented, the skeleton, dependency configuration, virtual environment and test
+harness exist, and the foundations are implemented — centralised `config.py`, the Pydantic
+contracts in `schemas.py`, dataset meta-features, run state (`graph/state.py`), provenance
+metadata, the shared exception hierarchy (`errors.py`) and structured logging. The engine,
+agents, graph nodes and web UI follow in later phases, so `uv run neuralpilot` starts the
+server only once the web layer exists.
 
 ## Prerequisites
 
@@ -76,6 +78,7 @@ uv run neuralpilot
 | `NEURALPILOT_HOST` / `NEURALPILOT_PORT` | `127.0.0.1` / `8000` | Web server |
 | `NEURALPILOT_MAX_ITERATIONS` | `5` | Maximum refinement iterations |
 | `NEURALPILOT_LOG_LEVEL` | `INFO` | Logging level |
+| `NEURALPILOT_LOG_JSON` | `off` | Emit one JSON object per log record |
 | `NEURALPILOT_RUN_BUDGET_S` | `900` | Wall-clock budget per run |
 | `NEURALPILOT_SEED` | `42` | Seed for splits, samplers and estimators |
 | `NEURALPILOT_MLFLOW` | `on` | MLflow tracking (`off` disables it) |
@@ -88,11 +91,15 @@ The full table, storage layout and evaluation protocol are documented in
 ```
 src/neuralpilot/
   config.py         tunables: paths, weights, thresholds, budgets, .env loading
-  __init__.py       console entry point and logging configuration
+  schemas.py        Pydantic contracts shared by the agents and the engine
+  errors.py         shared exception hierarchy for the documented failure modes
+  meta_features.py  dataset meta-features and the safe column summary
+  provenance.py     code and library versions recorded with every run
+  __init__.py       console entry point, logging configuration (text or JSON)
   agents/           the LLM reasoning steps (requirement, planning, reflection)
   engine/           deterministic execution: loader, splits, preprocessing, HPO,
                     training, evaluation, explainability, tracking, runner
-  graph/            LangGraph orchestration and the deterministic decision rules
+  graph/            run state; LangGraph orchestration and deterministic decisions
   knowledge/        documentation RAG (ingest, store, retrieve)
   memory/           experiment log, similarity, migrations
   validation/       constraint checks and the validation report

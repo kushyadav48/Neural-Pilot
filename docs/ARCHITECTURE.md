@@ -284,6 +284,13 @@ shapes: `Constraint`, `ConstraintResult`, `ConstraintWeights`, `RequirementSpec`
 `ValidationReport`, `ReflectionSuggestion`, `ReflectionOutput`, `DecisionOutput`,
 `IterationLog`, `BestAttempt`.
 
+The persisted final report is formalised as `FinalReport` with its nested `TuningBlock`,
+`RunHistoryEntry` and `ReproducibilityBlock`, using exactly the keys
+`reporting.build_final_report` produces. `errors.py` collects the exception family the phases
+raise (`DatasetLoadError`, `InvalidTargetError`, `InvalidPlanError`,
+`UnsupportedComponentError`, `ExecutionError`/`TrainingError` and the `LLMError` group); each
+also keeps the builtin it replaced.
+
 Enumerations: `ProblemType`, `PrimaryMetric`, `SplitStrategy`, `WeakestBlock`, `Decision`,
 `ConstraintName`, `CandidateSource`.
 
@@ -473,9 +480,14 @@ NEURAL-PILOT/
 │   ├── test_logging.py
 │   ├── engine/  graph/  fixtures/
 └── src/neuralpilot/
-    ├── __init__.py           # main(), logging, __version__
+    ├── __init__.py           # main(), text/JSON logging, __version__
     ├── config.py             # all tunables, .env loading (reference copy)
-    ├── accounts/  agents/  engine/  graph/  knowledge/  memory/
+    ├── schemas.py            # every Pydantic contract (Phase 1)
+    ├── errors.py             # shared exception hierarchy (Phase 1)
+    ├── meta_features.py      # dataset meta-features (Phase 1)
+    ├── provenance.py         # code/library versions (Phase 1)
+    ├── graph/state.py        # NPState, CHECKPOINT_TYPES, plan_reset (Phase 1)
+    ├── accounts/  agents/  engine/  knowledge/  memory/
     └── validation/  web/static/{css,js}
 ```
 
@@ -488,8 +500,8 @@ package docstrings above are the contract each phase fills in.
 
 | Phase | Scope | Reference source |
 | --- | --- | --- |
-| 0 (this) | Docs, structure, deps, env, logging, tests | — |
-| 1 | `schemas.py`, `meta_features.py`, `provenance.py` | contracts |
+| 0 (done) | Docs, structure, deps, env, logging, tests | — |
+| 1 (done) | `schemas.py`, `errors.py`, `meta_features.py`, `provenance.py`, `graph/state.py`, structured logging | contracts |
 | 2 | Registry, verification, profiling, scoring, plateau, loader, splits | deterministic core |
 | 3 | Engine package + `execution.run_pipeline` | `engine/` |
 | 4 | LLM clients (`llm_client`, `langchain_llm`, `observability`) and the three agents | `agents/`, `llm_*` |

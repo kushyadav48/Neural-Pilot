@@ -4,6 +4,7 @@ These assertions pin the constants the spec treats as fixed (§3.1, §4.1, §4.4
 §4.5) so a later phase cannot drift from them silently.
 """
 
+import importlib
 import os
 
 import pytest
@@ -99,6 +100,34 @@ def test_active_llm_model_follows_the_selected_source(monkeypatch):
     assert config.active_llm_model() == config.LLM_CONFIG.model
     monkeypatch.setattr(config, "LLM_SOURCE", "nvidia")
     assert config.active_llm_model() == config.NVIDIA_CONFIG.model
+
+
+def test_iteration_and_budget_limits_are_consistent():
+    assert isinstance(config.MAX_ITERATIONS, int) and isinstance(config.SEED, int)
+    assert config.MAX_ITERATIONS_MIN <= config.MAX_ITERATIONS <= config.MAX_ITERATIONS_MAX
+    assert config.RUN_BUDGET_MIN_S <= config.RUN_BUDGET_S <= config.RUN_BUDGET_MAX_S
+    assert config.MAX_ITERATIONS_MIN >= 2  # iteration 1 never accepts
+
+
+def test_iteration_cap_and_seed_are_configurable(monkeypatch):
+    monkeypatch.setenv("NEURALPILOT_MAX_ITERATIONS", "7")
+    monkeypatch.setenv("NEURALPILOT_SEED", "13")
+    try:
+        reloaded = importlib.reload(config)
+        assert reloaded.MAX_ITERATIONS == 7
+        assert reloaded.SEED == 13
+    finally:
+        monkeypatch.delenv("NEURALPILOT_MAX_ITERATIONS", raising=False)
+        monkeypatch.delenv("NEURALPILOT_SEED", raising=False)
+        importlib.reload(config)
+    assert config.MAX_ITERATIONS == 5
+    assert config.SEED == 42
+
+
+def test_the_seed_default_is_the_documented_one():
+    assert config.SEED == 42
+    assert config.LLM_CONFIG.temperature == 0.2
+    assert config.LLM_CONFIG.max_tokens > 0
 
 
 def test_llm_config_reads_the_documented_variables(monkeypatch):

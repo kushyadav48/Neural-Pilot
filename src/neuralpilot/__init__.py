@@ -4,20 +4,27 @@ The LLM never writes or executes code. It selects and parametrizes trusted
 components from scikit-learn, XGBoost, CatBoost, Optuna and SHAP; the
 execution engine performs the work and records every step.
 
-Phase 0 keeps this module to process setup only: the package version, the
-logging configuration and the console entry point. The agents, the execution
-engine, the LangGraph orchestration and the web app arrive in later phases.
+This module holds process setup only: the package version, the logging
+configuration and the console entry point. The contracts, state, agents, engine,
+orchestration and web app live in their own modules.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+from datetime import UTC, datetime
 
 __version__ = "0.1.0"
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 DEFAULT_LOG_LEVEL = "INFO"
+# Set to "on"/"1"/"true" to emit one JSON object per record instead of log text.
+LOG_JSON_ENV = "NEURALPILOT_LOG_JSON"
+# Extra keys a caller attaches with ``logger.info(msg, extra={...})``. The JSON
+# formatter copies them to the top level so a run's records stay queryable.
+STRUCTURED_FIELDS = ("run_id", "node", "iteration", "component", "attempt")
 
 
 def resolve_log_level(level: str | None = None) -> int:
@@ -31,13 +38,54 @@ def resolve_log_level(level: str | None = None) -> int:
     return logging.getLevelNamesMapping().get(name, logging.INFO)
 
 
-def configure_logging(level: str | None = None, *, force: bool = False) -> int:
-    """Configure the root logger once, using the project's single format.
+def structured_logging_enabled(value: bool | None = None) -> bool:
+    """Whether records are emitted as JSON. An explicit value wins over the env."""
+    if value is not None:
+        return value
+    return os.environ.get(LOG_JSON_ENV, "off").strip().lower() in ("on", "1", "true")
 
-    Returns the effective root level. Call it before anything logs; importing
-    the package deliberately has no logging side effect.
+
+class JsonFormatter(logging.Formatter):
+    """Render a record as one JSON object with a stable set of keys.
+
+    ``timestamp``, ``level``, ``logger`` and ``message`` are always present;
+    the fields in `STRUCTURED_FIELDS` are added when the caller supplied them,
+    and an attached traceback is rendered as ``exception``.
     """
-    logging.basicConfig(level=resolve_log_level(level), format=LOG_FORMAT, force=force)
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, object] = {
+            "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(
+                timespec="milliseconds"
+            ),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        for field in STRUCTURED_FIELDS:
+            value = getattr(record, field, None)
+            if value is not None:
+                payload[field] = value
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload, default=str)
+
+
+def configure_logging(
+    level: str | None = None, *, force: bool = False, json_output: bool | None = None
+) -> int:
+    """Configure the root logger once and return the effective level.
+
+    Text output uses the project's single `LOG_FORMAT`; structured output writes
+    one JSON object per record (see `JsonFormatter`). Call it before anything
+    logs; importing the package deliberately has no logging side effect.
+    """
+    if structured_logging_enabled(json_output):
+        handler = logging.StreamHandler()
+        handler.setFormatter(JsonFormatter())
+        logging.basicConfig(level=resolve_log_level(level), handlers=[handler], force=force)
+    else:
+        logging.basicConfig(level=resolve_log_level(level), format=LOG_FORMAT, force=force)
     return logging.getLogger().level
 
 
@@ -75,4 +123,13 @@ def main() -> None:
     )
 
 
-__all__ = ["LOG_FORMAT", "configure_logging", "main", "resolve_log_level"]
+__all__ = [
+    "LOG_FORMAT",
+    "LOG_JSON_ENV",
+    "STRUCTURED_FIELDS",
+    "JsonFormatter",
+    "configure_logging",
+    "main",
+    "resolve_log_level",
+    "structured_logging_enabled",
+]

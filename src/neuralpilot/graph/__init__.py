@@ -1,8 +1,11 @@
 """LangGraph orchestration: state, nodes, pure routers, checkpointer.
 
-Planned modules, implemented in a later phase:
+Implemented now:
 
 - ``state.py``      ``NPState`` (serialisable primitives, dicts and Pydantic models).
+
+Planned modules, implemented in a later phase:
+
 - ``context.py``    ``RunContext``: the live objects a node needs, never checkpointed.
 - ``resources.py``  datasets and prepared splits, looked up by fingerprint or run id.
 - ``nodes.py``      one function per step (understand, clarify, prepare,
