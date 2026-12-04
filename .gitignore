@@ -1,0 +1,31 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+.env.prev
+
+# Runtime data (uploaded datasets, experiment DB, trained model artifacts)
+/data/*
+!/data/.gitkeep
+/runs/*
+!/runs/.gitkeep
+
+# Env
+.env
+.claude
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+
+# Editors
+.vscode/
+
+# Training output (CatBoost writes this next to the working directory)
+/catboost_info/

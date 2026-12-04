@@ -1,0 +1,111 @@
+# Neural Pilot
+
+Neural Pilot is a machine-learning workflow where four agents plan and reason, while a
+deterministic Execution Engine performs the actual work. The LLM selects and parametrizes
+trusted components from scikit-learn, XGBoost, CatBoost, Optuna and SHAP; it never writes or
+executes code.
+
+The application accepts a CSV dataset and a plain-English prediction goal, then runs this loop:
+
+```
+upload CSV + goal
+  → Requirement Understanding Agent (target, task type, objective weights)
+  → Planning Agent (one trusted pipeline, informed by similar past runs)
+  → deterministic verification + registry resolution
+  → Execution Engine (preprocess, tune, train, evaluate, log)
+  → Reflection Agent (weakest block) → Decision (accept / refine / replan / stop)
+  → final report, saved model, assumptions, run history, optional SHAP
+```
+
+Only one clarification can be asked during a run, and only when the target-column confidence is
+low. The complete architecture, module inventory, contracts, UI design and dependency map are in
+[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
+
+## Implementation status
+
+**Phase 0 — repository analysis and foundation.** The reference project has been analysed and
+documented; the project skeleton, dependency configuration, virtual environment, logging and
+test harness are in place. The runtime modules (schemas, engine, agents, graph, web UI) are
+implemented in the following phases and are not part of this phase, so `uv run neuralpilot`
+starts the server only once the web layer exists.
+
+## Prerequisites
+
+Install [uv](https://docs.astral.sh/uv/). The project targets Python 3.12 (`requires-python
+>=3.12`); `uv sync` provisions it automatically. The agents call an LLM through
+[Hugging Face Inference Providers](https://huggingface.co/docs/inference-providers) by default,
+or NVIDIA NIM when `NEURALPILOT_LLM_SOURCE=nvidia`. A token is required for interactive runs
+only; the test suite needs no network and no API key.
+
+## Commands
+
+```bash
+# First-time setup: create .venv, install runtime and dev dependencies, write uv.lock.
+uv sync
+
+# Configure the LLM: copy the template and fill in a token. The project's .env is
+# loaded automatically on startup; real environment variables always win.
+cp .env.copy .env
+
+# Run the test suite (no network, no token).
+uv run pytest
+
+# Lint.
+uv run ruff check .
+
+# Start the app once the web layer exists.
+uv run neuralpilot
+# Open http://127.0.0.1:8000
+```
+
+`uv run` uses the project virtual environment; activate it with `source .venv/bin/activate`
+(Git Bash) or `.venv\Scripts\activate` (cmd/PowerShell) if you prefer a shell.
+
+## Configuration
+
+`.env.copy` lists every supported variable with its default. The essentials:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `HF_TOKEN` | — | Hugging Face token; required for agent calls |
+| `HF_MODEL` | `meta-llama/Llama-3.3-70B-Instruct` | Hugging Face model |
+| `HF_PROVIDER` | `auto` | Hugging Face inference provider |
+| `NEURALPILOT_LLM_SOURCE` | `huggingface` | `huggingface` or `nvidia` |
+| `NVIDIA_API_KEY` / `NVIDIA_MODEL` / `NVIDIA_BASE_URL` | — / `meta/llama-3.3-70b-instruct` / — | NVIDIA NIM |
+| `NEURALPILOT_LLM_BACKEND` | `langchain` | `langchain` or `hf` (rollback) |
+| `NEURALPILOT_HOST` / `NEURALPILOT_PORT` | `127.0.0.1` / `8000` | Web server |
+| `NEURALPILOT_MAX_ITERATIONS` | `5` | Maximum refinement iterations |
+| `NEURALPILOT_LOG_LEVEL` | `INFO` | Logging level |
+| `NEURALPILOT_RUN_BUDGET_S` | `900` | Wall-clock budget per run |
+| `NEURALPILOT_SEED` | `42` | Seed for splits, samplers and estimators |
+| `NEURALPILOT_MLFLOW` | `on` | MLflow tracking (`off` disables it) |
+
+The full table, storage layout and evaluation protocol are documented in
+[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
+
+## Project layout
+
+```
+src/neuralpilot/
+  config.py         tunables: paths, weights, thresholds, budgets, .env loading
+  __init__.py       console entry point and logging configuration
+  agents/           the LLM reasoning steps (requirement, planning, reflection)
+  engine/           deterministic execution: loader, splits, preprocessing, HPO,
+                    training, evaluation, explainability, tracking, runner
+  graph/            LangGraph orchestration and the deterministic decision rules
+  knowledge/        documentation RAG (ingest, store, retrieve)
+  memory/           experiment log, similarity, migrations
+  validation/       constraint checks and the validation report
+  accounts/         users, sessions, run ownership
+  web/              FastAPI app and the vanilla-JS console
+tests/              offline pytest suite (engine/, graph/, fixtures/)
+docs/               architecture reference
+data/               uploaded datasets (git-ignored)
+runs/               sqlite stores, models, MLflow, knowledge index (git-ignored)
+```
+
+## Scope
+
+Deferred by the spec and not part of this rebuild: parallel A/B/C planning, a vector database
+for experiment retrieval, web search, cross-iteration ensembling, Pareto optimization and full
+retrieval-augmented planning against papers.
