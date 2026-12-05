@@ -45,9 +45,23 @@ through fixed per-category fallbacks, recording `{requested, selected, reason}`.
 checks a plan against the dataset before execution — target existence and values, task
 compatibility, target missingness, parameter validity — and warns about class imbalance, an
 excessive feature-to-row ratio, fallbacks and skipped feature-engineering steps. Both are pure
-functions of the plan and the data; neither calls an LLM. Scoring, splits and the execution
-engine follow in later phases, so `uv run neuralpilot` starts the server only once the web layer
-exists.
+functions of the plan and the data; neither calls an LLM. Multi-objective scoring and the
+agent/graph layers follow in later phases, so `uv run neuralpilot` starts the server only once
+the web layer exists.
+
+**Phase 4 — ML execution engine.** `engine/` executes a verified plan end to end, with no LLM
+involved. `data_loading.py` builds the feature matrix and label-encodes the target while
+dropping identifier, free-text, constant and target-copy columns; `splits.py` provides
+stratified, random, time and group holdouts plus CV folds drawn from the training rows only,
+with recorded integrity checks; `preprocessing.py` imputes, scales and encodes inside the
+pipeline so every fitted statistic comes from training rows; `feature_engineering.py` wraps
+the registered steps with width guardrails; `model_factory.py` builds the six model families
+with fixed seeds and CUDA support for XGBoost/CatBoost (with a CPU retry); `hpo.py` runs
+Optuna random/TPE searches within the configured trial and time budget; `training.py`,
+`evaluation.py` and `explainability.py` produce CV/holdout metrics, latency and optional SHAP;
+`persistence.py` writes the complete fitted pipeline to `runs/models/<run_id>.joblib`; and
+`diagnostics.py`/`runner.py` record every stage, fallback and error. Its tests use synthetic
+classification and regression datasets and never call an LLM.
 
 ## Prerequisites
 
@@ -100,6 +114,9 @@ uv run neuralpilot
 | `NEURALPILOT_RUN_BUDGET_S` | `900` | Wall-clock budget per run |
 | `NEURALPILOT_SEED` | `42` | Seed for splits, samplers and estimators |
 | `NEURALPILOT_MLFLOW` | `on` | MLflow tracking (`off` disables it) |
+| `NEURALPILOT_GPU` | `on` | CUDA for XGBoost/CatBoost where available (`off` forces CPU) |
+| `NEURALPILOT_N_JOBS` | `-1` | Threads for fits; `1` gives bitwise-reproducible models |
+| `NEURALPILOT_SHAP` | `on` | Permit SHAP explanations (`off` disables them) |
 
 The full table, storage layout and evaluation protocol are documented in
 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).

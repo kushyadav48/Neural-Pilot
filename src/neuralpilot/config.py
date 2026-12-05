@@ -282,3 +282,27 @@ NVIDIA_CONFIG = NvidiaConfig()
 def active_llm_model() -> str:
     """Model name of the source selected by NEURALPILOT_LLM_SOURCE."""
     return NVIDIA_CONFIG.model if LLM_SOURCE == "nvidia" else LLM_CONFIG.model
+
+
+# --- Execution engine (Phase 4) -------------------------------------------------
+# GPU acceleration is attempted only where the library and this computer already
+# support it; every fit has a CPU path, and a failed GPU fit is retried on CPU
+# and recorded as a fallback. "off" forces CPU everywhere.
+GPU_ENABLED = os.environ.get("NEURALPILOT_GPU", "on").strip().lower() in ("on", "1", "true")
+GPU_DEVICE_ID = os.environ.get("NEURALPILOT_GPU_DEVICE", "0")
+# -1 means "all cores" for scikit-learn, XGBoost and CatBoost.
+N_JOBS = _env_int("NEURALPILOT_N_JOBS", -1)
+# Missing-value imputation defaults; preprocessing builds one imputer per kind.
+NUMERIC_IMPUTE_STRATEGY = os.environ.get("NEURALPILOT_NUMERIC_IMPUTE", "median")
+CATEGORICAL_IMPUTE_STRATEGY = os.environ.get("NEURALPILOT_CATEGORICAL_IMPUTE", "most_frequent")
+# One-hot encoding is capped so a wide text-like category cannot explode memory.
+ONEHOT_MAX_CARDINALITY = _env_int("NEURALPILOT_ONEHOT_MAX_CARDINALITY", 50)
+# Execution diagnostics and explainability.
+SHAP_ENABLED = os.environ.get("NEURALPILOT_SHAP", "on").strip().lower() in ("on", "1", "true")
+SHAP_MAX_ROWS = _env_int("NEURALPILOT_SHAP_MAX_ROWS", 500)
+SHAP_BACKGROUND_ROWS = _env_int("NEURALPILOT_SHAP_BACKGROUND_ROWS", 100)
+SHAP_TOP_FEATURES = 10
+# Saved pipelines are compressed with joblib (0 disables compression).
+JOBLIB_COMPRESS = _env_int("NEURALPILOT_JOBLIB_COMPRESS", 3)
+# A CV fold needs at least this many rows in total to be meaningful.
+MIN_ROWS_FOR_SPLIT = 4

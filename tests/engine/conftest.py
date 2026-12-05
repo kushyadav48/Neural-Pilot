@@ -114,3 +114,61 @@ def leaky_regression_frame(regression_frame) -> pd.DataFrame:
     frame["price_dup"] = frame["price"]
     frame["doubled_value"] = frame["price"] * 2.0 + 10.0
     return frame
+
+
+# --- Phase 4 execution fixtures -------------------------------------------------
+
+
+@pytest.fixture
+def exec_classification_frame() -> pd.DataFrame:
+    """A churn-like classification frame: numeric signal, categoricals, a date,
+    an identifier, a copy of the target and missing values."""
+    rng = np.random.default_rng(21)
+    n = 240
+    signal = rng.normal(size=n)
+    frame = pd.DataFrame(
+        {
+            "signal": signal,
+            "noise": rng.normal(size=n),
+            "segment": rng.choice(["core", "growth", "smb"], n),
+            "weight": rng.uniform(10, 100, n),
+            "signup": pd.date_range("2024-01-01", periods=n, freq="D"),
+            "customer_ref": [f"R{i:05d}" for i in range(n)],
+            "target_copy": np.where(signal > 0, "yes", "no"),
+            "converted": np.where(signal + 0.6 * rng.normal(size=n) > 0.4, "yes", "no"),
+        }
+    )
+    frame.loc[frame.index[:12], "weight"] = np.nan
+    frame.loc[frame.index[12:18], "segment"] = None
+    return frame
+
+
+@pytest.fixture
+def exec_regression_frame() -> pd.DataFrame:
+    """A regression frame with a clean linear signal and a categorical."""
+    rng = np.random.default_rng(22)
+    n = 220
+    x1, x2 = rng.normal(size=n), rng.normal(size=n)
+    return pd.DataFrame(
+        {
+            "x1": x1,
+            "x2": x2,
+            "kind": rng.choice(["a", "b"], n),
+            "yield_kg": 20 + 3.0 * x1 - 1.5 * x2 + rng.normal(0, 0.5, n),
+        }
+    )
+
+
+@pytest.fixture
+def exec_ordered_frame() -> pd.DataFrame:
+    """A frame with a monotone timestamp and repeated groups."""
+    n = 180
+    rng = np.random.default_rng(23)
+    return pd.DataFrame(
+        {
+            "when": pd.date_range("2023-01-01", periods=n, freq="D"),
+            "account": [f"A{i // 6:03d}" for i in range(n)],
+            "x": rng.normal(size=n),
+            "value": rng.normal(size=n) * 2 + 5,
+        }
+    )
