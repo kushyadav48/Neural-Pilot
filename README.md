@@ -63,6 +63,21 @@ Optuna random/TPE searches within the configured trial and time budget; `trainin
 `diagnostics.py`/`runner.py` record every stage, fallback and error. Its tests use synthetic
 classification and regression datasets and never call an LLM.
 
+**Phase 5 — evaluation, scoring and experiment memory.** `scoring.py` computes the
+composite score `w_acc·accuracy_norm + w_lat·(1 − latency_norm) + w_interp·interp_norm`
+from measured metrics, latency and the registry's interpretability class, with the weights
+normalized from the requirement. `validation/constraints.py` checks hard and soft user
+limits (metric floor, latency, train time, model size, interpretability, CV spread) and
+records each measured value against its threshold; `validation/report.py` assembles the
+`ValidationReport` and the Pareto front. `plateau.py` stops a run when the score gains
+under 2% over the last two iterations or the same weakest block repeats without a net
+gain. `memory/` keeps one SQLite row per run and one per iteration (meta-features,
+plan, model configuration, metrics, composite score, weakest block, decision) and
+retrieves the most similar past runs by cosine similarity over the scaled
+`[n_rows, n_cols, n_classes, missing_pct, categorical_ratio]` vector — no vector
+database. `tracking.py` logs an MLflow parent run per run and a nested child run per
+candidate, and a tracking error is recorded instead of failing the run.
+
 ## Prerequisites
 
 Install [uv](https://docs.astral.sh/uv/). The project targets Python 3.12 (`requires-python

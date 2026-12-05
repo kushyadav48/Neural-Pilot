@@ -27,6 +27,7 @@ __all__ = [
     "LLMNotConfiguredError",
     "LLMTransportError",
     "NeuralPilotError",
+    "RepositoryError",
     "TrainingError",
     "UnsupportedComponentError",
 ]
@@ -122,6 +123,15 @@ class TrainingError(ExecutionError):
     """Fitting or tuning an estimator failed, or produced no usable model."""
 
     code = "training_error"
+
+
+# --- Experiment store ------------------------------------------------------------
+
+
+class RepositoryError(NeuralPilotError, RuntimeError):
+    """The SQLite experiment store could not be opened, read or written."""
+
+    code = "repository_error"
 
 
 # --- LLM ------------------------------------------------------------------------
