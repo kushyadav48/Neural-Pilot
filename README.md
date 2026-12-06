@@ -126,6 +126,23 @@ store; the best completed attempt is kept and its model is saved as
 callers: acceptance, refinement, replanning, stopping, clarification,
 cancellation, verification retries, fallback plans, duplicate plans and recovery.
 
+**Phase 8 — web application.** `web/app.py` serves a single-page console and its JSON
+API: CSV upload and validation, run creation, status, execution progress and activity,
+clarification, cancellation, retry, the measured final report and the saved model.
+`web/manager.py` drives each run in its own background thread over the checkpointed
+graph, keeps a separate read-only inspector for polling and records per-run timestamps
+so the run rail and wall-clock duration survive a restart. `web/datasets.py` writes
+uploads under opaque ids, validates them through the engine's loader and profiles them
+for the dataset-information panel. `web/views.py` derives status, progress, the agent
+activity feed, metrics and iteration history from checkpointed state only; no value is
+invented. The console is dependency-free ES modules (`index.html`, `css/app.css`,
+`js/*`) reproducing the reference design: rail with run history, upload and dataset
+information, objective and run limits, live progress, agent activity, clarification,
+measured performance, iteration history, SHAP explanations, the final report and model
+download. Every control calls the API. `tests/web/` covers uploads and rejections, run
+creation and limit validation, the full run → report → download path, live progress,
+SHAP, clarification, cancellation and retry, all offline.
+
 ## Prerequisites
 
 Install [uv](https://docs.astral.sh/uv/). The project targets Python 3.12 (`requires-python
@@ -150,7 +167,7 @@ uv run pytest
 # Lint.
 uv run ruff check .
 
-# Start the app once the web layer exists.
+# Start the app.
 uv run neuralpilot
 # Open http://127.0.0.1:8000
 ```
