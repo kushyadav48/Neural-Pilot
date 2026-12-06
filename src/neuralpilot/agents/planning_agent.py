@@ -92,10 +92,16 @@ def generate_plan(
     previous_plan: PlanSpec | None = None,
     reflection: ReflectionOutput | None = None,
     iteration: int = 1,
+    verification_feedback: str | None = None,
     llm: StructuredCaller | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> PlanningOutput:
-    """Design one plan for ``iteration`` and check it against the registry."""
+    """Design one plan for ``iteration`` and check it against the registry.
+
+    ``verification_feedback`` is the reason the previous plan was rejected by
+    deterministic verification or could not be executed; an orchestrator
+    retrying the planner passes it so the next plan is not the same plan again.
+    """
     caller = llm or call_structured
     data = _view.meta_dict(meta_features)
     prompt = _prompt(
@@ -109,6 +115,7 @@ def generate_plan(
         previous_plan=previous_plan,
         reflection=reflection,
         iteration=iteration,
+        verification_feedback=verification_feedback,
     )
     reply = caller(
         prompt,
@@ -151,6 +158,7 @@ def _prompt(
     previous_plan: PlanSpec | None,
     reflection: ReflectionOutput | None,
     iteration: int,
+    verification_feedback: str | None = None,
 ) -> str:
     sections = [
         f"Prediction goal:\n{goal.strip() or '(no goal text was given)'}",
@@ -182,6 +190,11 @@ def _prompt(
         sections.insert(
             0,
             _refinement_block(reflection, previous_plan),
+        )
+    if verification_feedback:
+        sections.append(
+            "Deterministic verification rejected the previous plan, so this plan must "
+            f"change: {verification_feedback}"
         )
     return "\n\n".join(sections)
 

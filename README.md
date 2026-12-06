@@ -100,6 +100,32 @@ and a plateau force `stop`, and an infeasible best attempt is never accepted. Th
 agents accept a `StructuredCaller`, so the whole suite runs on fake callers with no
 token and no network.
 
+**Phase 7 — LangGraph orchestration and autonomous execution.** `graph/` compiles a
+LangGraph `StateGraph` whose eighteen nodes implement the workflow one step at a
+time: `receive_inputs`, `extract_metadata`, `understand`, `clarify`, `prepare`,
+`retrieve_knowledge`, `start_iteration`, `plan`, `verify_plan`, `execute`,
+`evaluate`, `score`, `record`, `reflect`, `decide`, `finalize`, `persist` and
+`fail`. Every conditional edge is a pure function in `graph/routing.py`,
+`graph/decision.py` applies the deterministic guardrails after the Decision
+Agent, and `graph/plans.py` digests a resolved plan so the same pipeline is
+never executed twice and builds the deterministic fallback plan when planner
+attempts are rejected. `graph/context.py` holds the seams a node needs (LLM
+caller, experiment store, MLflow tracker, dataset cache, cancellation event) and
+`graph/resources.py` re-reads the dataset on resume. Checkpoints go to
+`runs/graph.sqlite3` through `SqliteSaver`, one thread per run id, with a
+serializer allowlist built from the Pydantic contracts, so a run interrupted by
+a crash, a restart or a clarification resumes at its last completed node in any
+process. `orchestrator.py` is the public interface — `create_run`,
+`run_to_completion`, `apply_clarification`, plus `cancel`, `get_state`,
+`iterations` and `report`. Verification failures, execution errors, fallbacks,
+agent decisions and every iteration are recorded in state and in the experiment
+store; the best completed attempt is kept and its model is saved as
+`runs/models/<run_id>.joblib` with the final report in
+`runs/reports/<run_id>.json`. The graph only ever runs a plan through
+`engine.runner.run_plan`, and the suite drives the whole graph with scripted LLM
+callers: acceptance, refinement, replanning, stopping, clarification,
+cancellation, verification retries, fallback plans, duplicate plans and recovery.
+
 ## Prerequisites
 
 Install [uv](https://docs.astral.sh/uv/). The project targets Python 3.12 (`requires-python
@@ -185,6 +211,10 @@ docs/               architecture reference
 data/               uploaded datasets (git-ignored)
 runs/               sqlite stores, models, MLflow, knowledge index (git-ignored)
 ```
+
+## Author
+
+Kush Yadav — kushyadav0111@gmail.com
 
 ## Scope
 

@@ -61,6 +61,7 @@ def test_appended_lists_use_the_operator_add_reducer():
 def test_plan_reset_clears_exactly_the_per_iteration_fields():
     reset = plan_reset()
     assert set(reset) == {
+        # Phase 1-6 planning fields
         "plan_attempt",
         "duplicate_rejections",
         "plan_rejection",
@@ -72,11 +73,28 @@ def test_plan_reset_clears_exactly_the_per_iteration_fields():
         "verification_warnings",
         "candidates",
         "iteration_candidates",
+        # Phase 7: the verified plan's identity, the iteration's fallbacks and
+        # the measured outcome the loop carries between nodes.
+        "plan_signature",
+        "iteration_fallbacks",
+        "fallback_plan_requested",
+        "execution_failure",
+        "last_execution",
+        "last_attempt_result",
+        "last_validation",
+        "last_holdout_metrics",
+        "last_cv_metrics",
+        "last_model_path",
+        "last_best_params",
+        "last_summary",
+        "reflection",
     }
     assert reset["plan_attempt"] == 0 and reset["duplicate_rejections"] == 0
     assert reset["plan"] is None and reset["candidate_plan"] is None
     assert reset["plan_source"] == "planner"
     assert reset["verification_warnings"] == [] and reset["iteration_candidates"] == []
+    assert reset["plan_signature"] == "" and reset["iteration_fallbacks"] == []
+    assert reset["last_validation"] is None and reset["reflection"] is None
 
 
 def test_a_new_iteration_keeps_history_and_drops_the_last_plan():

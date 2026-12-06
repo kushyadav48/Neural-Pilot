@@ -28,6 +28,7 @@ def isolated_run_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "experiments.sqlite3")
     monkeypatch.setattr(config, "ACCOUNTS_DB_PATH", tmp_path / "accounts.sqlite3")
     monkeypatch.setattr(config, "MODELS_DIR", tmp_path / "models")
+    monkeypatch.setattr(config, "REPORTS_DIR", tmp_path / "reports")
     monkeypatch.setattr(config, "MLFLOW_ENABLED", False)
     monkeypatch.setattr(config, "MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path / 'mlflow.db'}")
     monkeypatch.setattr(config, "MLFLOW_ARTIFACT_ROOT", str(tmp_path / "mlartifacts"))

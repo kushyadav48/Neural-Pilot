@@ -180,9 +180,11 @@ POLYNOMIAL_MAX_DEGREE = 2
 RETRIEVAL_TOP_K = 3 # Top similar models (already trained)
 MIN_SIMILARITY = _env_float("NEURALPILOT_MIN_SIMILARITY", 0.5)
 
-# --- Orchestration graph (LangGraph, Phase 3) ---
+# --- Orchestration graph (LangGraph, Phase 7) ---
 GRAPH_DB_PATH = RUNS_DIR / "graph.sqlite3"  # checkpoints; thread_id = run_id
 MODELS_DIR = RUNS_DIR / "models"
+# The final report of every run, one JSON file per run id.
+REPORTS_DIR = RUNS_DIR / "reports"
 MAX_PLAN_ATTEMPTS = 3  # plan -> verify -> dedupe tries per iteration
 MAX_CLARIFICATION_ROUNDS = 2
 

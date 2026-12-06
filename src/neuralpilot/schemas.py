@@ -485,6 +485,12 @@ class FinalReport(BaseModel):
     closest_per_violation: dict = Field(default_factory=dict)
     best_plan: PlanSpec
     unsupported_recommendations: list[UnsupportedRecommendation] = Field(default_factory=list)
+    # Phase 7: what the run tried and could not do, kept with the report so it
+    # is readable after the run instead of only in the checkpoint.
+    verification_failures: list[dict] = Field(default_factory=list)
+    execution_errors: list[dict] = Field(default_factory=list)
+    agent_decisions: list[dict] = Field(default_factory=list)
+    fallbacks: list[dict] = Field(default_factory=list)
     mlflow_run_id: str | None = None
     shap_summary: dict | None = None
     assumptions: list[str] = Field(default_factory=list)
