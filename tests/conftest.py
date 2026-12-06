@@ -11,6 +11,8 @@ import pytest
 
 # Must happen before `neuralpilot.config` is imported below.
 os.environ.setdefault("NEURALPILOT_DOTENV", "off")
+# The suite never traces to LangSmith, even on a developer's machine that does.
+os.environ.setdefault("LANGSMITH_TRACING", "false")
 
 from neuralpilot import config  # noqa: E402
 

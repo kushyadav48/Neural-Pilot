@@ -78,6 +78,28 @@ retrieves the most similar past runs by cosine similarity over the scaled
 database. `tracking.py` logs an MLflow parent run per run and a nested child run per
 candidate, and a tracking error is recorded instead of failing the run.
 
+**Phase 6 — the four agents.** `llm_langchain.py` is the LangChain transport they
+share: `HuggingFaceEndpoint` + `ChatHuggingFace` for Hugging Face Inference Providers
+or `ChatNVIDIA` for NVIDIA NIM (hosted or through `NVIDIA_BASE_URL`), selected by
+`NEURALPILOT_LLM_SOURCE`. Every call asks for structured output — the provider's own
+method when it supports one, otherwise a bounded JSON-repair loop (ask, parse, validate,
+send the exact error back once) — validates the reply with the Pydantic schema, retries
+transport failures with exponential backoff, and can attach names and redacted ids to
+LangSmith when `LANGSMITH_TRACING` is on. `agents/requirement_agent.py` names the
+target column, task type and objective weights, and queues exactly one question when
+target confidence is below 0.7 (low weight confidence uses the defaults silently).
+`agents/planning_agent.py` designs the pipeline from the requirement, dataset
+meta-features, similar runs, measured attempts and documentation passages, then checks
+every component and parameter against the registry, clamps the trial count, limits
+evidence to retrieved passages and, on a refinement, keeps every block except the
+reflected one unchanged. `agents/reflection_agent.py` names the weakest block and the
+change that should fix it, and a deterministic guard drops any suggestion that cannot
+change anything or is already the plan's configuration. `agents/decision_agent.py`
+keeps the `accept | refine | replan | stop` contract as a rule table; the iteration cap
+and a plateau force `stop`, and an infeasible best attempt is never accepted. The
+agents accept a `StructuredCaller`, so the whole suite runs on fake callers with no
+token and no network.
+
 ## Prerequisites
 
 Install [uv](https://docs.astral.sh/uv/). The project targets Python 3.12 (`requires-python

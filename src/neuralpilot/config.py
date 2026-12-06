@@ -242,6 +242,17 @@ _DEFAULT_STRUCTURED_METHOD = {"huggingface": "function_calling", "nvidia": "none
 if not LLM_STRUCTURED_METHOD:
     LLM_STRUCTURED_METHOD = _DEFAULT_STRUCTURED_METHOD.get(LLM_SOURCE, "none")
 
+# --- Optional LangSmith tracing (Phase 6) ---
+# LangChain reads LANGSMITH_TRACING / LANGSMITH_API_KEY itself. These two let
+# the transport name one run per agent call and attach ids only (never prompts
+# or data) as metadata, so a trace carries no dataset content.
+LANGSMITH_TRACING = os.environ.get("LANGSMITH_TRACING", "false").strip().lower() in (
+    "on",
+    "1",
+    "true",
+)
+LANGSMITH_PROJECT = os.environ.get("LANGSMITH_PROJECT", "neuralpilot-dev")
+
 
 # --- LLM client (Hugging Face Inference Providers, OpenAI-compatible) ---
 @dataclass
