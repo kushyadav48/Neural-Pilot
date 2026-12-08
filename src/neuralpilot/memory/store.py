@@ -1,487 +1,337 @@
-"""SQLite experiment log: one row per run and one row per iteration.
+"""Experiment store: SQLite persistence and evidence-gated retrieval (Phase 7).
 
-A stored run keeps everything later planning reads without re-running anything:
-its dataset meta-features, the pipeline plan, the model configuration, the
-evaluation results and composite scores, the weakest block per iteration, the
-final decision and the saved model path. ``ExperimentRecord`` is the row and
-``ExperimentRepository`` is the store at ``runs/experiments.sqlite3``.
+Every run that reaches a terminal state is stored, including failures, with
+its iteration log, metrics, model path, dataset fingerprint and library
+versions. Every measured attempt of a run is stored in its own table, so a
+later run can warm-start from the parameters that actually worked.
 
-The schema is created and migrated by ``memory.migrations`` on first use, and
-the same ``run_id`` saved twice updates its row instead of duplicating it
-(iterations are kept). JSON is written with sorted keys so two equal records
-produce identical bytes. SQLite failures raise ``RepositoryError``; an empty
-store returns empty results rather than failing.
+Retrieval returns only *usable evidence* (see `is_usable_evidence`): finalized
+runs, not flagged as suspect, whose plan still resolves against the current
+registry, and whose final model met the user's hard constraints. Failed runs
+are kept for the record but never returned as evidence.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import NamedTuple
 
 from .. import config
-from ..errors import RepositoryError
-from ..schemas import AttemptSummary, Decision, IterationLog
-from .migrations import apply_migrations
+from ..meta_features import DatasetMetaFeatures
+from ..registry import component_exists
+from ..schemas import AttemptSummary, UnsupportedRecommendation
+from .migrations import migrate
+from .similarity import memory_vector, similarity
 
-__all__ = ["ExperimentRecord", "ExperimentRepository"]
-
-_RUN_COLUMNS = (
-    "run_id",
-    "created_at",
-    "dataset_name",
-    "dataset_fingerprint",
-    "n_rows",
-    "n_cols",
-    "n_classes",
-    "missing_pct",
-    "categorical_ratio",
-    "meta_features",
-    "plan",
-    "model_family",
-    "model_config",
-    "metrics",
-    "cv_metrics",
-    "composite_score",
-    "accuracy_norm",
-    "latency_norm",
-    "interp_norm",
-    "primary_metric",
-    "latency_ms_per_1k",
-    "weakest_block",
-    "final_decision",
-    "decision_rationale",
-    "feasible",
-    "constraint_results",
-    "model_path",
-)
-
-_ITERATION_COLUMNS = (
-    "run_id",
-    "iteration",
-    "created_at",
-    "signature",
-    "plan_source",
-    "plan_summary",
-    "composite_score",
-    "accuracy_norm",
-    "latency_norm",
-    "interp_norm",
-    "primary_metric",
-    "cv_mean",
-    "cv_std",
-    "latency_ms_per_1k",
-    "weakest_block",
-    "decision",
-    "decision_rationale",
-    "decision_forced",
-    "candidates",
-    "plan_adjustments",
-    "fallbacks",
-    "verification_warnings",
-)
+EVIDENCE_OK = "ok"
+EVIDENCE_SUSPECT_LEAKAGE = "suspect_leakage"
 
 
-@dataclass(frozen=True)
+@dataclass
 class ExperimentRecord:
-    """One finished run, as the experiment store keeps it.
-
-    The five retrieval meta-features are read from ``meta_features`` through
-    the properties, so they cannot drift from the stored metadata.
-    """
-
     run_id: str
     dataset_name: str
-    meta_features: dict[str, Any]
-    created_at: str = field(default_factory=lambda: _utc_now())
-    dataset_fingerprint: str | None = None
-    plan: dict[str, Any] = field(default_factory=dict)
-    model_family: str | None = None
-    model_config: dict[str, Any] = field(default_factory=dict)
-    metrics: dict[str, float] = field(default_factory=dict)
-    cv_metrics: dict[str, Any] = field(default_factory=dict)
-    composite_score: float | None = None
-    accuracy_norm: float | None = None
-    latency_norm: float | None = None
-    interp_norm: float | None = None
-    primary_metric: str | None = None
-    latency_ms_per_1k: float | None = None
-    weakest_block: str | None = None
-    final_decision: str | None = None
-    decision_rationale: str | None = None
-    feasible: bool | None = None
-    constraint_results: list[dict[str, Any]] = field(default_factory=list)
+    problem_type: str | None
+    target_column: str | None
+    meta_features: dict
+    plan: dict
+    scores: list[float]
+    weakest_block_history: list[str]
+    final_decision: str | None
+    final_composite_score: float | None
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    status: str = "finalized"
+    error: str | None = None
+    iteration_logs: list[dict] = field(default_factory=list)
+    final_metrics: dict = field(default_factory=dict)
     model_path: str | None = None
+    dataset_fingerprint: str | None = None
+    code_version: str | None = None
+    lib_versions: dict = field(default_factory=dict)
+    final_report: dict | None = None
+    mlflow_run_id: str | None = None
+    evidence_quality: str = EVIDENCE_OK
+    activity_log: list[dict] = field(default_factory=list)  # what the UI showed while the run ran
 
-    def _number(self, key: str) -> float:
-        try:
-            return float(self.meta_features.get(key) or 0.0)
-        except (TypeError, ValueError):
-            return 0.0
+    @classmethod
+    def new(cls, **kwargs) -> "ExperimentRecord":
+        kwargs.setdefault("run_id", str(uuid.uuid4()))
+        return cls(**kwargs)
 
-    @property
-    def n_rows(self) -> int:
-        return int(self._number("n_rows"))
+    @classmethod
+    def _from_row(cls, row: sqlite3.Row) -> "ExperimentRecord":
+        report = row["final_report_json"]
+        return cls(
+            run_id=row["run_id"],
+            created_at=row["created_at"],
+            dataset_name=row["dataset_name"],
+            problem_type=row["problem_type"],
+            target_column=row["target_column"],
+            meta_features=json.loads(row["meta_features_json"]),
+            plan=json.loads(row["plan_json"]),
+            scores=json.loads(row["scores_json"]),
+            weakest_block_history=json.loads(row["weakest_block_history_json"]),
+            final_decision=row["final_decision"],
+            final_composite_score=row["final_composite_score"],
+            status=row["status"],
+            error=row["error"],
+            iteration_logs=json.loads(row["iteration_logs_json"]),
+            final_metrics=json.loads(row["final_metrics_json"]),
+            model_path=row["model_path"],
+            dataset_fingerprint=row["dataset_fingerprint"],
+            code_version=row["code_version"],
+            lib_versions=json.loads(row["lib_versions_json"]),
+            final_report=json.loads(report) if report else None,
+            mlflow_run_id=row["mlflow_run_id"],
+            evidence_quality=row["evidence_quality"],
+            activity_log=json.loads(row["activity_log_json"]),
+        )
 
-    @property
-    def n_cols(self) -> int:
-        return int(self._number("n_cols"))
 
-    @property
-    def n_classes(self) -> int:
-        return int(self._number("n_classes"))
+class SimilarExperiment(NamedTuple):
+    record: ExperimentRecord
+    similarity: float  # exp(-distance) in (0, 1]; 1 = identical meta-features
 
-    @property
-    def missing_pct(self) -> float:
-        return self._number("missing_pct")
 
-    @property
-    def categorical_ratio(self) -> float:
-        return self._number("categorical_ratio")
+def plan_components_registered(plan: dict) -> bool:
+    """True when every component a stored plan names still exists in the
+    registry. A renamed or removed component makes the stored configuration
+    impossible to reproduce, so its evidence is not used (Phase 7 hard filter)."""
+    family = plan.get("model_family")
+    if family and not component_exists("model_family", family):
+        return False
+    tuning = plan.get("tuning") or {}
+    if tuning.get("component") and not component_exists("tuner", tuning["component"]):
+        return False
+    for step in plan.get("preprocessing") or []:
+        category = step.get("category")
+        if category in ("encoder", "scaler") and not component_exists(category, step.get("component", "")):
+            return False
+    return True
 
-    def vector(self) -> list[float]:
-        """Raw retrieval vector ``[n_rows, n_cols, n_classes, missing_pct,
-        categorical_ratio]``; ``memory.similarity`` scales it before use."""
-        return [
-            float(self.n_rows),
-            float(self.n_cols),
-            float(self.n_classes),
-            self.missing_pct,
-            self.categorical_ratio,
-        ]
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "run_id": self.run_id,
-            "created_at": self.created_at,
-            "dataset_name": self.dataset_name,
-            "dataset_fingerprint": self.dataset_fingerprint,
-            "meta_features": dict(self.meta_features),
-            "plan": dict(self.plan),
-            "model_family": self.model_family,
-            "model_config": dict(self.model_config),
-            "metrics": dict(self.metrics),
-            "cv_metrics": dict(self.cv_metrics),
-            "composite_score": self.composite_score,
-            "accuracy_norm": self.accuracy_norm,
-            "latency_norm": self.latency_norm,
-            "interp_norm": self.interp_norm,
-            "primary_metric": self.primary_metric,
-            "latency_ms_per_1k": self.latency_ms_per_1k,
-            "weakest_block": self.weakest_block,
-            "final_decision": self.final_decision,
-            "decision_rationale": self.decision_rationale,
-            "feasible": self.feasible,
-            "constraint_results": list(self.constraint_results),
-            "model_path": self.model_path,
-        }
+def is_usable_evidence(record: ExperimentRecord) -> bool:
+    """Whether a stored run may be cited as evidence for a new run."""
+    if record.status != "finalized" or record.evidence_quality != EVIDENCE_OK:
+        return False
+    if record.final_report is not None and not record.final_report.get("feasible", True):
+        return False  # the final model missed a hard constraint: not a model to copy
+    return plan_components_registered(record.plan)
 
 
 class ExperimentRepository:
-    """The experiment log; each call opens, migrates if needed, then closes."""
+    def __init__(self, db_path: Path | str = config.DB_PATH):
+        self.db_path = str(db_path)
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        migrate(self._conn)
 
-    def __init__(self, path: str | Path | None = None) -> None:
-        self.path = Path(path) if path is not None else Path(config.DB_PATH)
-        self._initialized = False
+    def close(self) -> None:
+        self._conn.close()
 
-    def initialize(self) -> int:
-        """Create or migrate the schema and return its version."""
-        with self._connection() as connection:
-            try:
-                return int(apply_migrations(connection))
-            except sqlite3.Error as exc:
-                raise RepositoryError(
-                    f"the experiment store could not be migrated: {exc}",
-                    details={"path": str(self.path)},
-                ) from exc
-
-    def save(self, record: ExperimentRecord) -> None:
-        """Insert or update ``record``'s run row (iterations are kept)."""
-        assignments = ", ".join(
-            f"{name} = excluded.{name}" for name in _RUN_COLUMNS if name != "run_id"
+    def save_run(self, record: ExperimentRecord) -> None:
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO runs
+                (run_id, created_at, dataset_name, problem_type, target_column,
+                 meta_features_json, plan_json, scores_json, weakest_block_history_json,
+                 final_decision, final_composite_score, status, error, iteration_logs_json,
+                 final_metrics_json, model_path, dataset_fingerprint, code_version,
+                 lib_versions_json, final_report_json, mlflow_run_id, evidence_quality)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.run_id,
+                record.created_at,
+                record.dataset_name,
+                record.problem_type,
+                record.target_column,
+                json.dumps(record.meta_features, default=str),
+                json.dumps(record.plan, default=str),
+                json.dumps(record.scores),
+                json.dumps(record.weakest_block_history),
+                record.final_decision,
+                record.final_composite_score,
+                record.status,
+                record.error,
+                json.dumps(record.iteration_logs, default=str),
+                json.dumps(record.final_metrics, default=str),
+                record.model_path,
+                record.dataset_fingerprint,
+                record.code_version,
+                json.dumps(record.lib_versions),
+                json.dumps(record.final_report, default=str) if record.final_report is not None else None,
+                record.mlflow_run_id,
+                record.evidence_quality,
+            ),
         )
-        sql = (
-            f"INSERT INTO runs ({', '.join(_RUN_COLUMNS)}) "
-            f"VALUES ({', '.join('?' for _ in _RUN_COLUMNS)}) "
-            f"ON CONFLICT(run_id) DO UPDATE SET {assignments}"
+        self._conn.commit()
+
+    def save_activity(self, run_id: str, activity_log: list[dict]) -> None:
+        """Store the UI activity log of a finished run. The graph does not produce this
+        log, so the web layer saves it once the run has reached a terminal state."""
+        self._conn.execute(
+            "UPDATE runs SET activity_log_json = ? WHERE run_id = ?",
+            (json.dumps(activity_log, default=str), run_id),
         )
-        self._write(sql, _run_values(record))
+        self._conn.commit()
 
-    def record_iteration(self, run_id: str, log: IterationLog) -> None:
-        """Insert or update one iteration of ``run_id`` (execution history)."""
-        assignments = ", ".join(
-            f"{name} = excluded.{name}"
-            for name in _ITERATION_COLUMNS
-            if name not in ("run_id", "iteration")
+    def save_attempts(self, run_id: str, attempts: list[AttemptSummary]) -> None:
+        """Replace this run's attempt rows. Saving twice leaves one row per signature."""
+        self._conn.execute("DELETE FROM attempts WHERE run_id = ?", (run_id,))
+        self._conn.executemany(
+            """
+            INSERT INTO attempts
+                (run_id, signature, iteration, source, model_family, primary_metric, cv_mean, cv_std,
+                 composite_score, feasible, latency_ms_per_1k, params_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    run_id,
+                    a.signature,
+                    a.iteration,
+                    a.source,
+                    a.model_family,
+                    a.primary_metric,
+                    a.cv_mean,
+                    a.cv_std,
+                    a.composite_score,
+                    int(a.feasible),
+                    a.latency_ms_per_1k,
+                    json.dumps(a.best_params, default=str),
+                )
+                for a in attempts
+            ],
         )
-        sql = (
-            f"INSERT INTO iterations ({', '.join(_ITERATION_COLUMNS)}) "
-            f"VALUES ({', '.join('?' for _ in _ITERATION_COLUMNS)}) "
-            f"ON CONFLICT(run_id, iteration) DO UPDATE SET {assignments}"
-        )
-        self._write(sql, _iteration_values(run_id, log))
+        self._conn.commit()
 
-    def get(self, run_id: str) -> ExperimentRecord | None:
-        """The stored run, or None when it is not in the store."""
-        with self._connection() as connection:
-            row = self._read_one(
-                connection, "SELECT * FROM runs WHERE run_id = ?", (str(run_id),)
-            )
-        return None if row is None else _record(row)
-
-    def records(self, *, limit: int | None = None) -> Sequence[ExperimentRecord]:
-        """Stored runs, newest first; ``limit`` caps the rows read."""
-        sql = "SELECT * FROM runs ORDER BY created_at DESC, run_id"
-        parameters: tuple[Any, ...] = ()
-        if limit is not None:
-            sql += " LIMIT ?"
-            parameters = (max(int(limit), 0),)
-        with self._connection() as connection:
-            rows = self._read_all(connection, sql, parameters)
-        return [_record(row) for row in rows]
-
-    def iterations(self, run_id: str) -> list[IterationLog]:
-        """One run's execution history, in iteration order."""
-        with self._connection() as connection:
-            rows = self._read_all(
-                connection,
-                "SELECT * FROM iterations WHERE run_id = ? ORDER BY iteration",
-                (str(run_id),),
-            )
-        return [_iteration_log(row) for row in rows]
-
-    def attempts(self, run_id: str) -> list[AttemptSummary]:
-        """The run's measured attempts, for the Pareto front and warm starts."""
-        record = self.get(run_id)
-        plan = dict(record.plan) if record is not None else {}
-        tuning = plan.get("tuning")
-        feature_steps = plan.get("feature_engineering") or []
+    def attempts_for_run(self, run_id: str) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM attempts WHERE run_id = ? ORDER BY iteration, signature", (run_id,)
+        ).fetchall()
         return [
-            AttemptSummary(
-                signature=log.signature,
-                iteration=log.iteration,
-                model_family=(record.model_family if record is not None else None) or "",
-                preprocessing=[
-                    str(step.get("component", ""))
-                    for step in plan.get("preprocessing") or []
-                    if isinstance(step, dict)
-                ],
-                feature_engineering=[
-                    str(step.get("name", ""))
-                    for step in feature_steps
-                    if isinstance(step, dict)
-                ],
-                tuning=str(tuning.get("component", ""))
-                if isinstance(tuning, dict)
-                else "",
-                best_params=dict(record.model_config) if record is not None else {},
-                primary_metric=log.primary_metric,
-                cv_mean=log.cv_mean,
-                cv_std=log.cv_std,
-                composite_score=log.composite_score,
-                latency_ms_per_1k=log.latency_ms_per_1k,
-                interp_norm=log.interp_norm,
-            )
-            for log in self.iterations(run_id)
+            {
+                "signature": r["signature"],
+                "iteration": r["iteration"],
+                "source": r["source"],
+                "model_family": r["model_family"],
+                "primary_metric": r["primary_metric"],
+                "cv_mean": r["cv_mean"],
+                "cv_std": r["cv_std"],
+                "composite_score": r["composite_score"],
+                "feasible": bool(r["feasible"]),
+                "latency_ms_per_1k": r["latency_ms_per_1k"],
+                "best_params": json.loads(r["params_json"]),
+            }
+            for r in rows
         ]
 
-    # --- Connections ---------------------------------------------------------
+    def save_unsupported(self, run_id: str, rows: list[UnsupportedRecommendation]) -> None:
+        """Replace this run's unsupported-recommendation rows (called once, at the end)."""
+        self._conn.execute("DELETE FROM unsupported_recommendations WHERE run_id = ?", (run_id,))
+        self._conn.executemany(
+            """
+            INSERT INTO unsupported_recommendations
+                (run_id, iteration, requested, category, source, reason, alternative_used,
+                 semantic_change, context_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    run_id,
+                    row.iteration,
+                    row.requested,
+                    row.category,
+                    row.source,
+                    row.reason,
+                    row.alternative_used,
+                    int(row.semantic_change),
+                    json.dumps(row.context, default=str),
+                )
+                for row in rows
+            ],
+        )
+        self._conn.commit()
 
-    @contextmanager
-    def _connection(self) -> Iterator[sqlite3.Connection]:
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(self.path)
-        except (OSError, sqlite3.Error) as exc:
-            raise RepositoryError(
-                f"the experiment store could not be opened: {exc}",
-                details={"path": str(self.path)},
-            ) from exc
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        try:
-            if not self._initialized:
-                apply_migrations(connection)
-                self._initialized = True
-            yield connection
-        except sqlite3.Error as exc:
-            raise RepositoryError(
-                f"the experiment store failed: {exc}", details={"path": str(self.path)}
-            ) from exc
-        finally:
-            connection.close()
+    def unsupported_for_run(self, run_id: str) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM unsupported_recommendations WHERE run_id = ? ORDER BY id", (run_id,)
+        ).fetchall()
+        return [
+            {
+                "iteration": r["iteration"],
+                "requested": r["requested"],
+                "category": r["category"],
+                "source": r["source"],
+                "reason": r["reason"],
+                "alternative_used": r["alternative_used"],
+                "semantic_change": bool(r["semantic_change"]),
+                "context": json.loads(r["context_json"]),
+            }
+            for r in rows
+        ]
 
-    def _write(self, sql: str, values: tuple[Any, ...]) -> None:
-        with self._connection() as connection, connection:
-            connection.execute(sql, values)
+    def all_runs(self, status: str | None = None) -> list[ExperimentRecord]:
+        if status is None:
+            rows = self._conn.execute("SELECT * FROM runs ORDER BY created_at DESC").fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM runs WHERE status = ? ORDER BY created_at DESC", (status,)
+            ).fetchall()
+        return [ExperimentRecord._from_row(r) for r in rows]
 
-    def _read_one(
-        self, connection: sqlite3.Connection, sql: str, parameters: tuple[Any, ...]
-    ) -> sqlite3.Row | None:
-        return connection.execute(sql, parameters).fetchone()
+    def get_run(self, run_id: str) -> ExperimentRecord | None:
+        row = self._conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        return ExperimentRecord._from_row(row) if row else None
 
-    def _read_all(
-        self, connection: sqlite3.Connection, sql: str, parameters: tuple[Any, ...]
-    ) -> list[sqlite3.Row]:
-        return list(connection.execute(sql, parameters).fetchall())
+    def retrieve_similar_experiments(
+        self,
+        meta_features: DatasetMetaFeatures,
+        k: int = config.RETRIEVAL_TOP_K,
+        *,
+        problem_type: str | None = None,
+        min_similarity: float = config.MIN_SIMILARITY,
+    ) -> list[SimilarExperiment]:
+        """Nearest usable runs by `memory_vector` similarity. Only usable
+        evidence of the same problem type is a candidate, and results below
+        `min_similarity` are dropped rather than passed off as evidence."""
+        query_vec = memory_vector(meta_features.to_dict(), problem_type)
 
+        scored: list[SimilarExperiment] = []
+        for record in self.all_runs(status="finalized"):
+            if problem_type is not None and record.problem_type != problem_type:
+                continue
+            if not is_usable_evidence(record):
+                continue
+            score = similarity(query_vec, memory_vector(record.meta_features, record.problem_type))
+            if score >= min_similarity:
+                scored.append(SimilarExperiment(record, score))
 
-# --- Row conversion --------------------------------------------------------------
-
-
-def _run_values(record: ExperimentRecord) -> tuple[Any, ...]:
-    return (
-        record.run_id,
-        record.created_at,
-        record.dataset_name,
-        record.dataset_fingerprint,
-        record.n_rows,
-        record.n_cols,
-        record.n_classes,
-        record.missing_pct,
-        record.categorical_ratio,
-        _encode(record.meta_features),
-        _encode(record.plan),
-        record.model_family,
-        _encode(record.model_config),
-        _encode(record.metrics),
-        _encode(record.cv_metrics),
-        record.composite_score,
-        record.accuracy_norm,
-        record.latency_norm,
-        record.interp_norm,
-        record.primary_metric,
-        record.latency_ms_per_1k,
-        record.weakest_block,
-        record.final_decision,
-        record.decision_rationale,
-        None if record.feasible is None else int(record.feasible),
-        _encode([_plain(item) for item in record.constraint_results]),
-        record.model_path,
-    )
-
-
-def _iteration_values(run_id: str, log: IterationLog) -> tuple[Any, ...]:
-    return (
-        str(run_id),
-        int(log.iteration),
-        _utc_now(),
-        log.signature,
-        log.plan_source,
-        _encode(log.plan_summary),
-        float(log.composite_score),
-        float(log.accuracy_norm),
-        float(log.latency_norm),
-        float(log.interp_norm),
-        log.primary_metric,
-        float(log.cv_mean),
-        float(log.cv_std),
-        float(log.latency_ms_per_1k),
-        log.weakest_block,
-        log.decision,
-        log.decision_rationale,
-        int(log.decision_forced),
-        _encode(log.candidates),
-        _encode(log.plan_adjustments),
-        _encode(log.fallbacks),
-        _encode(log.verification_warnings),
-    )
+        scored.sort(key=lambda item: item.similarity, reverse=True)
+        return scored[:k]
 
 
-def _record(row: sqlite3.Row) -> ExperimentRecord:
-    run_id = str(row["run_id"])
-    return ExperimentRecord(
-        run_id=run_id,
-        dataset_name=str(row["dataset_name"]),
-        meta_features=dict(_decode(row["meta_features"], run_id, "meta_features")),
-        created_at=str(row["created_at"]),
-        dataset_fingerprint=row["dataset_fingerprint"],
-        plan=dict(_decode(row["plan"], run_id, "plan")),
-        model_family=row["model_family"],
-        model_config=dict(_decode(row["model_config"], run_id, "model_config")),
-        metrics=dict(_decode(row["metrics"], run_id, "metrics")),
-        cv_metrics=dict(_decode(row["cv_metrics"], run_id, "cv_metrics")),
-        composite_score=row["composite_score"],
-        accuracy_norm=row["accuracy_norm"],
-        latency_norm=row["latency_norm"],
-        interp_norm=row["interp_norm"],
-        primary_metric=row["primary_metric"],
-        latency_ms_per_1k=row["latency_ms_per_1k"],
-        weakest_block=row["weakest_block"],
-        final_decision=row["final_decision"],
-        decision_rationale=row["decision_rationale"],
-        feasible=None if row["feasible"] is None else bool(row["feasible"]),
-        constraint_results=list(
-            _decode(row["constraint_results"], run_id, "constraint_results")
-        ),
-        model_path=row["model_path"],
-    )
-
-
-def _iteration_log(row: sqlite3.Row) -> IterationLog:
-    run_id = str(row["run_id"])
-    iteration = int(row["iteration"])
-    return IterationLog(
-        iteration=iteration,
-        plan_summary=dict(_decode(row["plan_summary"], run_id, "plan_summary")),
-        signature=str(row["signature"]),
-        plan_source=str(row["plan_source"]),
-        composite_score=float(row["composite_score"]),
-        accuracy_norm=float(row["accuracy_norm"]),
-        latency_norm=float(row["latency_norm"]),
-        interp_norm=float(row["interp_norm"]),
-        primary_metric=str(row["primary_metric"]),
-        cv_mean=float(row["cv_mean"]),
-        cv_std=float(row["cv_std"]),
-        latency_ms_per_1k=float(row["latency_ms_per_1k"]),
-        weakest_block=str(row["weakest_block"]),
-        decision=_decision(row["decision"]),
-        decision_rationale=str(row["decision_rationale"]),
-        decision_forced=bool(row["decision_forced"]),
-        candidates=list(_decode(row["candidates"], run_id, f"candidates/{iteration}")),
-        plan_adjustments=list(
-            _decode(row["plan_adjustments"], run_id, f"plan_adjustments/{iteration}")
-        ),
-        fallbacks=list(_decode(row["fallbacks"], run_id, f"fallbacks/{iteration}")),
-        verification_warnings=list(
-            _decode(
-                row["verification_warnings"],
-                run_id,
-                f"verification_warnings/{iteration}",
-            )
-        ),
-    )
-
-
-def _decision(value: Any) -> Decision:
-    text = str(value)
-    if text not in ("accept", "refine", "replan", "stop"):  # pragma: no cover - guarded write
-        raise RepositoryError(f"stored decision '{text}' is not a valid outcome")
-    return cast(Decision, text)
-
-
-def _plain(item: Any) -> Any:
-    return item.model_dump() if hasattr(item, "model_dump") else dict(item)
-
-
-def _encode(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, default=str)
-
-
-def _decode(value: Any, run_id: str, column: str) -> Any:
+def retrieve_similar_experiments(
+    meta_features: DatasetMetaFeatures,
+    k: int = config.RETRIEVAL_TOP_K,
+    repo: ExperimentRepository | None = None,
+    *,
+    problem_type: str | None = None,
+    min_similarity: float = config.MIN_SIMILARITY,
+) -> list[SimilarExperiment]:
+    """Module-level convenience wrapper — the interface seam named in §5."""
+    owns_repo = repo is None
+    repo = repo or ExperimentRepository()
     try:
-        return json.loads(value)
-    except (TypeError, ValueError) as exc:
-        raise RepositoryError(
-            f"stored '{column}' for run '{run_id}' is not valid JSON",
-            details={"run_id": run_id, "column": column},
-        ) from exc
-
-
-def _utc_now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
+        return repo.retrieve_similar_experiments(
+            meta_features, k=k, problem_type=problem_type, min_similarity=min_similarity
+        )
+    finally:
+        if owns_repo:
+            repo.close()

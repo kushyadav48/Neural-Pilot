@@ -1,128 +1,98 @@
-"""Versioned schema of the SQLite experiment store (``runs/experiments.sqlite3``).
+"""Schema of the experiment store, upgraded in place (Phase 7, Deliverable 7).
 
-``SCHEMA_VERSION`` is the version this code expects. ``apply_migrations``
-creates the ``meta`` table, applies every migration newer than the stored
-version in order, and records the new version — in one idempotent call, so an
-empty, current or older store always ends up on ``SCHEMA_VERSION``.
-
-Each migration script uses ``IF NOT EXISTS`` and is applied once, in order; a
-new schema change appends a migration instead of editing an old one.
+Each entry in `MIGRATIONS` upgrades the database by one version, tracked by
+`PRAGMA user_version`. Never edit a released migration; append a new one.
 """
 
 from __future__ import annotations
 
 import sqlite3
 
-__all__ = [
-    "BASE_SCHEMA",
-    "MIGRATIONS",
-    "SCHEMA_VERSION",
-    "apply_migrations",
-    "current_version",
-]
-
-SCHEMA_VERSION = 1
-
 BASE_SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-"""
-
-_SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
     created_at TEXT NOT NULL,
-    dataset_name TEXT NOT NULL,
-    dataset_fingerprint TEXT,
-    n_rows INTEGER NOT NULL DEFAULT 0,
-    n_cols INTEGER NOT NULL DEFAULT 0,
-    n_classes INTEGER NOT NULL DEFAULT 0,
-    missing_pct REAL NOT NULL DEFAULT 0,
-    categorical_ratio REAL NOT NULL DEFAULT 0,
-    meta_features TEXT NOT NULL DEFAULT '{}',
-    plan TEXT NOT NULL DEFAULT '{}',
-    model_family TEXT,
-    model_config TEXT NOT NULL DEFAULT '{}',
-    metrics TEXT NOT NULL DEFAULT '{}',
-    cv_metrics TEXT NOT NULL DEFAULT '{}',
-    composite_score REAL,
-    accuracy_norm REAL,
-    latency_norm REAL,
-    interp_norm REAL,
-    primary_metric TEXT,
-    latency_ms_per_1k REAL,
-    weakest_block TEXT,
+    dataset_name TEXT,
+    problem_type TEXT,
+    target_column TEXT,
+    meta_features_json TEXT NOT NULL,
+    plan_json TEXT NOT NULL,
+    scores_json TEXT NOT NULL,
+    weakest_block_history_json TEXT NOT NULL,
     final_decision TEXT,
-    decision_rationale TEXT,
-    feasible INTEGER,
-    constraint_results TEXT NOT NULL DEFAULT '[]',
-    model_path TEXT
-);
-CREATE INDEX IF NOT EXISTS runs_created ON runs (created_at DESC, run_id);
-
-CREATE TABLE IF NOT EXISTS iterations (
-    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
-    iteration INTEGER NOT NULL,
-    created_at TEXT NOT NULL,
-    signature TEXT NOT NULL DEFAULT '',
-    plan_source TEXT NOT NULL DEFAULT 'planner',
-    plan_summary TEXT NOT NULL DEFAULT '{}',
-    composite_score REAL NOT NULL,
-    accuracy_norm REAL NOT NULL,
-    latency_norm REAL NOT NULL,
-    interp_norm REAL NOT NULL,
-    primary_metric TEXT NOT NULL DEFAULT '',
-    cv_mean REAL NOT NULL DEFAULT 0,
-    cv_std REAL NOT NULL DEFAULT 0,
-    latency_ms_per_1k REAL NOT NULL DEFAULT 0,
-    weakest_block TEXT NOT NULL,
-    decision TEXT NOT NULL,
-    decision_rationale TEXT NOT NULL DEFAULT '',
-    decision_forced INTEGER NOT NULL DEFAULT 0,
-    candidates TEXT NOT NULL DEFAULT '[]',
-    plan_adjustments TEXT NOT NULL DEFAULT '[]',
-    fallbacks TEXT NOT NULL DEFAULT '[]',
-    verification_warnings TEXT NOT NULL DEFAULT '[]',
-    PRIMARY KEY (run_id, iteration)
+    final_composite_score REAL
 );
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _SCHEMA_V1),)
+MIGRATIONS: list[list[str]] = [
+    [
+        "ALTER TABLE runs ADD COLUMN status TEXT NOT NULL DEFAULT 'finalized'",
+        "ALTER TABLE runs ADD COLUMN error TEXT",
+        "ALTER TABLE runs ADD COLUMN iteration_logs_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE runs ADD COLUMN final_metrics_json TEXT NOT NULL DEFAULT '{}'",
+        "ALTER TABLE runs ADD COLUMN model_path TEXT",
+        "ALTER TABLE runs ADD COLUMN dataset_fingerprint TEXT",
+        "ALTER TABLE runs ADD COLUMN code_version TEXT",
+        "ALTER TABLE runs ADD COLUMN lib_versions_json TEXT NOT NULL DEFAULT '{}'",
+        "ALTER TABLE runs ADD COLUMN final_report_json TEXT",
+    ],
+    [  # Phase 4 + 6: MLflow parent run, and components the registry could not use.
+        "ALTER TABLE runs ADD COLUMN mlflow_run_id TEXT",
+        """
+        CREATE TABLE IF NOT EXISTS unsupported_recommendations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            iteration INTEGER NOT NULL,
+            requested TEXT NOT NULL,
+            category TEXT NOT NULL,
+            source TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            alternative_used TEXT,
+            semantic_change INTEGER NOT NULL,
+            context_json TEXT NOT NULL
+        )
+        """,
+    ],
+    [  # Phase 7: evidence gating, and every measured attempt (not just the final model).
+        # Runs stored before leakage handling existed have no report and a churn-like
+        # name; the audit found those churn models leaked CustomerID, so they are
+        # kept in the table but never returned as evidence.
+        "ALTER TABLE runs ADD COLUMN evidence_quality TEXT NOT NULL DEFAULT 'ok'",
+        """
+        UPDATE runs SET evidence_quality = 'suspect_leakage'
+        WHERE status = 'finalized' AND final_report_json IS NULL AND lower(dataset_name) LIKE '%churn%'
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS attempts (
+            run_id TEXT NOT NULL,
+            signature TEXT NOT NULL,
+            iteration INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            model_family TEXT NOT NULL,
+            primary_metric TEXT NOT NULL,
+            cv_mean REAL NOT NULL,
+            cv_std REAL NOT NULL,
+            composite_score REAL NOT NULL,
+            feasible INTEGER NOT NULL,
+            latency_ms_per_1k REAL,
+            params_json TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (run_id, signature)
+        )
+        """,
+    ],
+    [  # Web UI: the live activity log, so a finished run can be reopened with its timeline.
+        "ALTER TABLE runs ADD COLUMN activity_log_json TEXT NOT NULL DEFAULT '[]'",
+    ],
+]
+SCHEMA_VERSION = len(MIGRATIONS)
 
 
-def current_version(connection: sqlite3.Connection) -> int:
-    """Stored schema version, or 0 for a store that has no ``meta`` row yet."""
-    try:
-        row = connection.execute(
-            "SELECT value FROM meta WHERE key = 'schema_version'"
-        ).fetchone()
-    except sqlite3.Error:
-        return 0
-    if row is None:
-        return 0
-    try:
-        return int(row[0])
-    except (TypeError, ValueError):
-        return 0
-
-
-def apply_migrations(connection: sqlite3.Connection) -> int:
-    """Bring ``connection`` to ``SCHEMA_VERSION`` and return the final version."""
-    connection.executescript(BASE_SCHEMA)
-    version = current_version(connection)
-    for number, script in MIGRATIONS:
-        if number <= version:
-            continue
-        connection.executescript(script)
-        version = number
-    connection.execute(
-        "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (str(version),),
-    )
-    # Also visible to tools that only read SQLite's built-in version pragma.
-    connection.execute(f"PRAGMA user_version = {int(version)}")
-    connection.commit()
-    return version
+def migrate(conn: sqlite3.Connection) -> None:
+    """Apply every migration newer than the database's recorded version."""
+    conn.execute(BASE_SCHEMA)
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    for target_version in range(version + 1, SCHEMA_VERSION + 1):
+        for statement in MIGRATIONS[target_version - 1]:
+            conn.execute(statement)
+        conn.execute(f"PRAGMA user_version = {target_version}")
+    conn.commit()

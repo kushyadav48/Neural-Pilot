@@ -1,54 +1,46 @@
-/* The app shell: rail behaviour, screen switching and the breadcrumb. */
+import { $, hide, show } from './dom.js';
+import { paintAvatar } from './avatar.js';
+import { startRouteLoop, stopRouteLoop } from './route-loop.js';
 
-import { $, show } from "./dom.js";
+// The app shell (rail + main column) and the sign-in page are never shown together.
+// Visibility here is UI only: the server enforces access to every run.
 
+export function showAuth() {
+  hide('app');
+  show('auth');
+  startRouteLoop(); // after the show: the token's position is measured, not assumed
+}
+
+export function showApp(email) {
+  $('who-email').textContent = email;
+  paintAvatar($('avatar'), email);
+  hide('auth');
+  show('app');
+  stopRouteLoop();
+  showScreen('new');
+}
+
+/** Show one of the main screens: 'new', 'run' or 'report'. */
 export function showScreen(name) {
-  document.querySelectorAll("[data-screen]").forEach((screen) => {
-    show(screen, screen.dataset.screen === name);
+  document.querySelectorAll('[data-screen]').forEach((screen) => {
+    screen.hidden = screen.dataset.screen !== name;
   });
-  const stage = $("#stage");
-  if (stage) stage.scrollTop = 0;
-  window.scrollTo({ top: 0 });
+  closeRail();
+  window.scrollTo(0, 0);
 }
 
-export function setCrumbs({ current, runId = null }) {
-  const currentCrumb = $("#crumb-current");
-  const runCrumb = $("#crumb-run");
-  if (currentCrumb) currentCrumb.textContent = current;
-  if (runCrumb) {
-    runCrumb.textContent = runId || "";
-    show(runCrumb, Boolean(runId));
-  }
+export function setCrumb(text) {
+  $('crumb').textContent = text;
 }
 
-export function initShell({ onNewRun }) {
-  const app = $("#app");
-  const toggle = $("#rail-toggle");
-  const scrim = $("#rail-scrim");
+export function closeRail() {
+  $('app').classList.remove('rail-open');
+}
 
-  const setOpen = (open) => {
-    app.classList.toggle("rail-open", open);
-    if (toggle) toggle.setAttribute("aria-expanded", String(open));
-    show(scrim, open);
-  };
-
-  toggle?.addEventListener("click", () =>
-    setOpen(!app.classList.contains("rail-open")),
-  );
-  scrim?.addEventListener("click", () => setOpen(false));
-  window.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") setOpen(false);
+export function initShell() {
+  $('menu-btn').onclick = () => $('app').classList.add('rail-open');
+  $('scrim').onclick = closeRail;
+  window.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closeRail();
   });
-
-  $("#new-run")?.addEventListener("click", () => {
-    setOpen(false);
-    onNewRun();
-  });
-  $("#brand")?.addEventListener("click", (event) => {
-    event.preventDefault();
-    setOpen(false);
-    onNewRun();
-  });
-
-  return { setOpen };
 }

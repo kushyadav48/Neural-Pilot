@@ -1,253 +1,152 @@
-"""Requirement Understanding Agent (§3.1, §4.1, Phase 6).
+"""Requirement Understanding Agent (§3.1).
 
-It reads a natural-language prediction goal and the dataset's column summary
-and produces `RequirementSpec`: the target column, the task type, the objective
-weights and their confidences.
+Input: raw user prompt + dataset meta-features (column names, dtypes,
+row/col count — never raw rows). Output: target column, problem type,
+constraint weights, and confidences.
 
-Every value the agent returns is checked here, deterministically, before the run
-uses it:
-
-- a target column that is not in the dataset sets `target_confidence` to 0.0;
-- a classification target with more than `TARGET_MAX_CLASSES` values, or a
-  regression target flagged categorical, switches the task type and records why;
-- weights that are not clear (`weight_confidence < 0.7`) are replaced with
-  `config.DEFAULT_CONSTRAINT_WEIGHTS` and the assumption is recorded;
-  weights are always normalized so they sum to one;
-- a `primary_metric` that does not fit the task type is dropped;
-- `time_column` / `group_column` are dropped when the dataset lacks them.
-
-Clarification rule: when `target_confidence < 0.7` the result carries exactly
-one clarifying question, built from the dataset's own column names. A low weight
-confidence never asks a question. Only one clarification is permitted per run;
-the graph enforces that when it relays the question.
+Clarification rule: if target_column confidence < 0.7, the orchestrator
+must ask the user one clarifying question before proceeding (§7). If
+weight_confidence < 0.7, we do NOT ask — we silently fall back to default
+weights and record the assumption in the final report.
 """
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import Any
+import json
+
+import pandas as pd
 
 from .. import config
-from ..llm_langchain import StructuredCaller, call_structured
-from ..schemas import ConstraintWeights, PrimaryMetric, ProblemType, RequirementSpec
-from . import _view
-
-__all__ = [
-    "Assessment",
-    "SYSTEM_PROMPT",
-    "needs_clarification",
-    "understand_requirement",
-]
-
-logger = logging.getLogger(__name__)
-
-SYSTEM_PROMPT = (
-    "You are the Requirement Understanding Agent of Neural Pilot.\n"
-    "You read a plain-English prediction goal and the column summary of a user's CSV dataset.\n"
-    "Decide which column the user wants to predict (target_column), whether the task is\n"
-    "classification or regression (problem_type), and what the user values\n"
-    "(constraint_weights: accuracy, latency, interpretability).\n"
-    "Rules:\n"
-    "- target_column must be one of the dataset's column names, copied exactly.\n"
-    "- target_confidence and weight_confidence are honest values in [0, 1]; never claim\n"
-    "  certainty you do not have.\n"
-    "- Use the default weights (accuracy 0.7, latency 0.15, interpretability 0.15) only when\n"
-    "  the goal does not reveal what the user values.\n"
-    "- primary_metric is optional; set it only when the goal names a metric.\n"
-    "- time_column and group_column are optional; set them only when the goal asks for a\n"
-    "  time-ordered or grouped evaluation and the column exists.\n"
-    "- constraints lists measurable limits the goal states (see the schema). Leave it empty\n"
-    "  when the goal states none; never invent a limit.\n"
-    "- assumptions lists what you inferred; keep each entry to one sentence.\n"
-    "You never see raw data rows and never write code.\n"
-    "Reply with one JSON object matching the RequirementSpec schema."
-)
-
-_CLASSIFICATION_METRICS: tuple[PrimaryMetric, ...] = (
-    "accuracy",
-    "balanced_accuracy",
-    "f1_weighted",
-    "f1_macro",
-    "roc_auc",
-)
-_REGRESSION_METRICS: tuple[PrimaryMetric, ...] = ("r2", "rmse", "mae")
-_QUESTION_COLUMNS = 6
+from ..llm_client import LLMClient, get_default_client
+from ..observability import traced
+from ..meta_features import DatasetMetaFeatures
+from ..profiling import derive_problem_type
+from ..schemas import ConstraintWeights, RequirementSpec
 
 
-@dataclass(frozen=True)
-class Assessment:
-    """The checked requirement plus the one question a run may ask.
+class InvalidClarification(ValueError):
+    """The clarification answer does not name a column of the dataset."""
 
-    ``clarifying_question`` is None unless target confidence is below the
-    threshold; the caller relays it at most once per run.
-    """
+    def __init__(self, answer: str, columns: list[str]):
+        self.answer = answer
+        self.columns = columns
+        super().__init__(
+            f"'{answer}' is not a column in the dataset. Available columns: {', '.join(columns)}"
+        )
 
-    spec: RequirementSpec
-    clarifying_question: str | None = None
-    notes: list[str] = field(default_factory=list)
+SYSTEM_PROMPT = """You are the Requirement Understanding Agent in the Neural Pilot system.
+You never write or execute code. You only read the user's plain-English goal and the \
+dataset's meta-features (column names, dtypes, cardinality — never raw rows) and produce \
+a structured specification.
+
+Rules:
+- Infer the target_column from the user's goal and the column names/dtypes. If uncertain, \
+still pick your best guess and reflect your uncertainty honestly in target_confidence (0-1).
+- Infer problem_type ("classification" or "regression") from the target column's dtype and \
+cardinality: low-cardinality/non-numeric targets are usually classification; \
+high-cardinality numeric targets are usually regression.
+- Infer constraint_weights (accuracy/latency/interpretability, each 0-1) from explicit \
+priority language in the user's goal (e.g. "fast", "explainable", "must be interpretable", \
+"as accurate as possible"). If no explicit priority language is present, use the default \
+0.7/0.15/0.15 split and set weight_confidence low (< 0.7).
+- Respond with ONLY a JSON object matching this schema, no prose, no markdown fences:
+{
+  "target_column": string,
+  "target_confidence": number (0-1),
+  "problem_type": "classification" | "regression",
+  "constraint_weights": {"accuracy": number, "latency": number, "interpretability": number},
+  "weight_confidence": number (0-1),
+  "assumptions": [string, ...],
+  "primary_metric": null | "accuracy" | "balanced_accuracy" | "f1_weighted" | "f1_macro" | "roc_auc" | "r2" | "rmse" | "mae",
+  "time_column": null | string,
+  "group_column": null | string,
+  "constraints": [{"name": string, "kind": "hard" | "soft", "threshold": number | string}]
+}
+- constraints: list of hard or soft requirements the user states about the model. Use only \
+these names: "min_primary_metric" (number), "max_latency_ms_per_1k" (number), \
+"max_train_seconds" (number), "max_model_mb" (number), "max_cv_std" (number), "interpretability" \
+("glass_box" or "explainable"). kind is "hard" for must-haves ("must", "at most", "under", \
+"no more than") and "soft" for preferences. Use an empty list when the user states none. \
+Never invent a limit the user did not mention.
+- primary_metric: set only if the user names a metric; otherwise null.
+- time_column / group_column: set only if the user explicitly asks for a time-ordered or \
+grouped evaluation (e.g. "predict future months", "customers must not leak across splits"); \
+otherwise null.
+"""
 
 
+def _user_prompt(user_goal: str, meta_features: DatasetMetaFeatures) -> str:
+    columns_summary = [
+        {"name": c["name"], "dtype": c["dtype"], "n_unique": c["n_unique"], "missing_pct": round(c["missing_pct"], 2)}
+        for c in meta_features.columns
+    ]
+    return (
+        f"User goal: {user_goal}\n\n"
+        f"Dataset shape: {meta_features.n_rows} rows x {meta_features.n_cols} columns\n"
+        f"Columns: {json.dumps(columns_summary)}\n"
+    )
+
+
+@traced("requirement_agent", tags=["agent"])
 def understand_requirement(
-    goal: str,
-    meta_features: Any,
-    *,
-    llm: StructuredCaller | None = None,
-    metadata: Mapping[str, Any] | None = None,
-) -> Assessment:
-    """Turn ``goal`` and the dataset summary into a checked RequirementSpec."""
-    caller = llm or call_structured
-    data = _view.meta_dict(meta_features)
-    prompt = "\n\n".join(
-        [
-            f"Prediction goal:\n{goal.strip() or '(no goal text was given)'}",
-            _view.json_block("Dataset column summary (no raw rows):", _summary(data)),
-            "Return one RequirementSpec JSON object.",
-        ]
+    user_goal: str, meta_features: DatasetMetaFeatures, client: LLMClient | None = None
+) -> RequirementSpec:
+    client = client or get_default_client()
+    spec = client.complete_json(
+        SYSTEM_PROMPT, _user_prompt(user_goal, meta_features), RequirementSpec
     )
-    reply = caller(
-        prompt,
-        RequirementSpec,
-        system=SYSTEM_PROMPT,
-        metadata={"agent": "requirement", **dict(metadata or {})},
-    )
-    return _guard(reply, data)
 
-
-def needs_clarification(result: Assessment) -> bool:
-    """Whether the run must ask the user one clarifying question."""
-    return result.clarifying_question is not None
-
-
-# --- Deterministic guards ---------------------------------------------------------
-
-
-def _summary(data: Mapping[str, Any]) -> dict[str, Any]:
-    keys = (
-        "n_rows",
-        "n_cols",
-        "n_classes",
-        "missing_pct",
-        "categorical_ratio",
-        "text_ratio",
-        "datetime_present",
-        "max_cardinality",
-        "minority_class_ratio",
-        "target_skew",
-        "columns",
-    )
-    return {key: data[key] for key in keys if key in data}
-
-
-def _guard(spec: RequirementSpec, data: Mapping[str, Any]) -> Assessment:
-    names = _view.column_names(data)
-    target = _view.column(data, spec.target_column)
-    notes = list(spec.assumptions)
-    confidence = float(spec.target_confidence)
-
-    if target is None:
-        confidence = 0.0
-        notes.append(
-            f"target column '{spec.target_column}' is not a column in the dataset"
+    if spec.weight_confidence < config.WEIGHT_CONFIDENCE_THRESHOLD:
+        spec.constraint_weights = ConstraintWeights(**config.DEFAULT_CONSTRAINT_WEIGHTS)
+        spec.assumptions.append(
+            "weight_confidence below threshold — fell back to default constraint weights "
+            f"({config.DEFAULT_CONSTRAINT_WEIGHTS['accuracy']}/"
+            f"{config.DEFAULT_CONSTRAINT_WEIGHTS['latency']}/"
+            f"{config.DEFAULT_CONSTRAINT_WEIGHTS['interpretability']})"
         )
 
-    problem_type = spec.problem_type
-    if target is not None:
-        n_unique = int(target.get("n_unique") or 0)
-        if problem_type == "classification" and n_unique > config.TARGET_MAX_CLASSES:
-            problem_type = "regression"
-            notes.append(
-                f"classification needs at most {config.TARGET_MAX_CLASSES} classes but "
-                f"'{spec.target_column}' has {n_unique}, so regression is used"
+    return spec
+
+
+def needs_clarification(spec: RequirementSpec) -> bool:
+    return spec.target_confidence < config.TARGET_CONFIDENCE_THRESHOLD
+
+
+def match_column(answer: str, columns: list[str]) -> str | None:
+    """Exact match first, then case/whitespace-insensitive."""
+    answer = answer.strip()
+    if answer in columns:
+        return answer
+    folded = answer.casefold()
+    matches = [c for c in columns if str(c).strip().casefold() == folded]
+    return matches[0] if len(matches) == 1 else None
+
+
+def apply_clarification_answer(
+    spec: RequirementSpec, target_column_answer: str, df: pd.DataFrame | None = None
+) -> RequirementSpec:
+    """§7: the single allowed mid-run user interaction. The clarifying
+    question asks the user to name the target column directly, so applying
+    the answer is deterministic — no second LLM call needed.
+
+    With `df`, the answer must match a column (case-insensitively) or
+    InvalidClarification is raised, and problem_type is re-derived from the
+    chosen column instead of keeping the guess made for a different column.
+    """
+    target = target_column_answer.strip()
+    assumptions = [*spec.assumptions, "target_column confirmed by user via clarifying question"]
+    update: dict = {"target_column": target, "target_confidence": 1.0}
+    if df is not None:
+        columns = [str(c) for c in df.columns]
+        matched = match_column(target, columns)
+        if matched is None:
+            raise InvalidClarification(target, columns)
+        problem_type = derive_problem_type(df[matched])
+        if problem_type != spec.problem_type:
+            assumptions.append(
+                f"problem_type re-derived as '{problem_type}' from target column '{matched}'"
             )
-        elif problem_type == "regression" and target.get("is_categorical"):
-            problem_type = "classification"
-            notes.append(
-                f"'{spec.target_column}' is categorical, so classification is used"
-            )
-
-    weights = spec.constraint_weights
-    if float(spec.weight_confidence) < config.WEIGHT_CONFIDENCE_THRESHOLD:
-        weights = ConstraintWeights(**config.DEFAULT_CONSTRAINT_WEIGHTS)
-        notes.append(
-            "the objective weights were not clear, so the default weights "
-            "(accuracy 0.7, latency 0.15, interpretability 0.15) are used"
-        )
-
-    primary = _primary_metric(spec.primary_metric, problem_type, notes)
-    time_column = _optional_column(spec.time_column, names, "time", notes)
-    group_column = _optional_column(spec.group_column, names, "group", notes)
-
-    guarded = spec.model_copy(
-        update={
-            "target_confidence": confidence,
-            "problem_type": problem_type,
-            "constraint_weights": weights.normalized(),
-            "primary_metric": primary,
-            "time_column": time_column,
-            "group_column": group_column,
-            "assumptions": _unique(notes),
-        }
-    )
-    question = None
-    if confidence < config.TARGET_CONFIDENCE_THRESHOLD:
-        question = _question(
-            spec.target_column if target is None else None,
-            names,
-        )
-        logger.info(
-            "target confidence %.2f is below %.2f; one clarification is queued",
-            confidence,
-            config.TARGET_CONFIDENCE_THRESHOLD,
-        )
-    return Assessment(spec=guarded, clarifying_question=question, notes=guarded.assumptions)
-
-
-def _primary_metric(
-    primary: PrimaryMetric | None, problem_type: ProblemType, notes: list[str]
-) -> PrimaryMetric | None:
-    if primary is None:
-        return None
-    allowed = _REGRESSION_METRICS if problem_type == "regression" else _CLASSIFICATION_METRICS
-    if primary in allowed:
-        return primary
-    notes.append(
-        f"primary metric '{primary}' does not fit {problem_type}, so the engine's "
-        "deterministic default is used"
-    )
-    return None
-
-
-def _optional_column(
-    name: str | None, names: list[str], kind: str, notes: list[str]
-) -> str | None:
-    if name is None:
-        return None
-    if name in names:
-        return name
-    notes.append(f"{kind} column '{name}' is not in the dataset and was ignored")
-    return None
-
-
-def _question(invalid: str | None, names: list[str]) -> str:
-    """The single question a run may ask, built from the dataset's columns."""
-    lead = (
-        f"'{invalid}' is not a column in this dataset."
-        if invalid
-        else "I could not tell which column you want to predict."
-    )
-    candidates = ", ".join(f"'{name}'" for name in names[:_QUESTION_COLUMNS])
-    listing = candidates or "the dataset has no usable columns"
-    return f"{lead} Which column should be predicted? The columns start with: {listing}."
-
-
-def _unique(notes: list[str]) -> list[str]:
-    seen: set[str] = set()
-    unique = []
-    for note in notes:
-        text = str(note).strip()
-        if text and text not in seen:
-            seen.add(text)
-            unique.append(text)
-    return unique
+        update = {"target_column": matched, "target_confidence": 1.0, "problem_type": problem_type}
+    updated = spec.model_copy(update=update)
+    updated.assumptions = assumptions
+    return updated

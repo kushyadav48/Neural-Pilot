@@ -41,7 +41,7 @@ class Constraint(BaseModel):
     source: Literal["user_form", "user_text", "default"] = "user_text"
 
     @model_validator(mode="after")
-    def _threshold_matches_name(self) -> Constraint:
+    def _threshold_matches_name(self) -> "Constraint":
         if self.name == "interpretability":
             if self.threshold not in ("glass_box", "explainable"):
                 raise ValueError("interpretability threshold must be 'glass_box' or 'explainable'")
@@ -64,7 +64,7 @@ class ConstraintWeights(BaseModel):
     latency: float = 0.15
     interpretability: float = 0.15
 
-    def normalized(self) -> ConstraintWeights:
+    def normalized(self) -> "ConstraintWeights":
         total = self.accuracy + self.latency + self.interpretability
         if total <= 0:
             return ConstraintWeights()
@@ -104,18 +104,13 @@ class RequirementSpec(BaseModel):
         dropped: list = []
         for item in data["constraints"]:
             try:
-                kept.append(
-                    item if isinstance(item, Constraint) else Constraint.model_validate(item)
-                )
+                kept.append(item if isinstance(item, Constraint) else Constraint.model_validate(item))
             except ValidationError:
                 dropped.append(item)
         if dropped:
             data = {
                 **data,
-                "assumptions": [
-                    *(data.get("assumptions") or []),
-                    f"ignored {len(dropped)} unsupported constraint(s)",
-                ],
+                "assumptions": [*(data.get("assumptions") or []), f"ignored {len(dropped)} unsupported constraint(s)"],
             }
         return {**data, "constraints": kept}
 
@@ -384,119 +379,3 @@ class BestAttempt(BaseModel):
     summary: AttemptSummary
     validation: ValidationReport
     attempt: AttemptResult
-
-
-# --- Final report (the persisted, user-facing shape) -------------------------------
-# `reporting.build_final_report` has always produced this dict; the models below
-# name the same keys so the report can be validated before it is stored or served.
-
-
-class ReproducibilityBlock(BaseModel):
-    """What a reader needs to reproduce a run's measurements."""
-
-    seed: int | None = None
-    max_iterations: int | None = None
-    budget_s: float | None = None
-    code_version: str = "unknown"
-    lib_versions: dict[str, str] = Field(default_factory=dict)
-    dataset_fingerprint: str | None = None
-    note: str = (
-        "LLM planning is not deterministic; given the recorded plan, execution is reproducible."
-    )
-
-
-class TuningBlock(BaseModel):
-    """What the tuner actually did. A plan's trial count is an upper bound: the
-    attempt's timeout can cut the search short."""
-
-    tuner: str | None = None
-    requested_trials: int | None = None
-    completed_trials: int | None = None
-    pruned_trials: int | None = None
-    failed_trials: int | None = None
-    stopped_reason: str | None = None
-
-
-class RunHistoryEntry(BaseModel):
-    """One line of the final report's run history, derived from an `IterationLog`."""
-
-    iteration: int
-    plan_summary: dict = Field(default_factory=dict)
-    signature: str = ""
-    plan_source: str = "planner"
-    composite_score: float
-    primary_metric: str = ""
-    cv_mean: float = 0.0
-    cv_std: float = 0.0
-    latency_ms_per_1k: float = 0.0
-    weakest_block: str
-    decision: str
-    decision_rationale: str
-    decision_forced: bool = False
-    candidates: list[dict] = Field(default_factory=list)
-
-    @classmethod
-    def from_log(cls, log: IterationLog) -> RunHistoryEntry:
-        return cls(
-            iteration=log.iteration,
-            plan_summary=dict(log.plan_summary),
-            signature=log.signature,
-            plan_source=log.plan_source,
-            composite_score=log.composite_score,
-            primary_metric=log.primary_metric,
-            cv_mean=log.cv_mean,
-            cv_std=log.cv_std,
-            latency_ms_per_1k=log.latency_ms_per_1k,
-            weakest_block=log.weakest_block,
-            decision=log.decision,
-            decision_rationale=log.decision_rationale,
-            decision_forced=log.decision_forced,
-            candidates=list(log.candidates),
-        )
-
-
-class FinalReport(BaseModel):
-    """The report a finished run returns and persists (§3.5)."""
-
-    run_id: str
-    dataset_name: str
-    target_column: str
-    problem_type: ProblemType
-    model_family: str
-    model_path: str
-    primary_metric: str
-    metrics: dict[str, float]
-    holdout_metrics: dict[str, float]
-    cv_metrics: dict[str, dict[str, float]]
-    composite_score: float
-    best_iteration: int
-    best_signature: str
-    best_hyperparameters: dict = Field(default_factory=dict)
-    latency_ms_per_1k: float
-    resources: dict = Field(default_factory=dict)
-    tuning: TuningBlock = Field(default_factory=TuningBlock)
-    constraint_weights: ConstraintWeights
-    acceptable: bool
-    feasible: bool
-    constraint_table: list[ConstraintResult] = Field(default_factory=list)
-    feasible_count: int = 0
-    attempt_count: int = 0
-    pareto_front: list[dict] = Field(default_factory=list)
-    closest_per_violation: dict = Field(default_factory=dict)
-    best_plan: PlanSpec
-    unsupported_recommendations: list[UnsupportedRecommendation] = Field(default_factory=list)
-    # Phase 7: what the run tried and could not do, kept with the report so it
-    # is readable after the run instead of only in the checkpoint.
-    verification_failures: list[dict] = Field(default_factory=list)
-    execution_errors: list[dict] = Field(default_factory=list)
-    agent_decisions: list[dict] = Field(default_factory=list)
-    fallbacks: list[dict] = Field(default_factory=list)
-    mlflow_run_id: str | None = None
-    shap_summary: dict | None = None
-    assumptions: list[str] = Field(default_factory=list)
-    data: dict = Field(default_factory=dict)
-    final_decision: Decision
-    final_decision_rationale: str
-    final_decision_forced: bool = False
-    run_history: list[RunHistoryEntry] = Field(default_factory=list)
-    reproducibility: ReproducibilityBlock

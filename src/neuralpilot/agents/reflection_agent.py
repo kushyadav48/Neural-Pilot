@@ -1,252 +1,138 @@
-"""Reflection Agent (§3.3, §4.3, Phase 6).
+"""Reflection Agent (§3.3, Phase 9).
 
-It reads the measured `ValidationReport` (and, when available, the execution
-diagnostics), names the one weakest pipeline block, explains why it is
-underperforming and proposes at most three concrete changes.
+Input: the validation report of the planner's plan (scores, constraint
+checks, per-block diagnostics), the attempts executed so far, and the budget
+left. Output: the weakest block, what is wrong, and at most one kind of change
+the planner should make.
 
-A deterministic guard then checks its reply before the decision step sees it:
-
-- a suggestion that targets any block other than the weakest one is dropped;
-- a suggestion naming the configuration the plan already uses is dropped;
-- a tuner suggestion is dropped when the plan does not tune (``NoTuning``);
-- a component that is not registered is dropped;
-- identical suggestions are kept once;
-- ``violated_constraints`` keeps only the constraints the report marks failing;
-- when no suggestion survives, ``proposed_action`` becomes ``none`` so the
-  decision step cannot refine on an untried-looking change that is already tried;
-- when a suggestion survives but no action is named, the block's change action is
-  used so the proposal is never silently dropped.
-
-The guard's removals are recorded in `guard_notes`; nothing is removed
-silently.
+The agent proposes; it does not decide. A violated constraint it names must
+be one the report shows as failing: a claim that does not match is sent back
+once, and anything still unmatched is dropped and noted in `guard_notes`.
+Suggested components are checked later, against the registry and the
+executed attempts, by `reflection_guard`.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Callable
 
-from .. import registry
-from ..llm_langchain import StructuredCaller, call_structured
-from ..schemas import (
-    AttemptSummary,
-    ExecutionResult,
-    PlanSpec,
-    ReflectionOutput,
-    ReflectionSuggestion,
-    ValidationReport,
-)
-from . import _view
-
-__all__ = ["SYSTEM_PROMPT", "guard_reflection", "reflect"]
+from ..llm_client import LLMClient, get_default_client
+from ..observability import traced
+from ..reflection_guard import failing_constraints, split_violated_claims
+from ..schemas import AttemptSummary, ReflectionOutput, UnsupportedRecommendation, ValidationReport
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = (
-    "You are the Reflection Agent of Neural Pilot.\n"
-    "You diagnose the weakest pipeline block from a measured validation report and\n"
-    "explain how the next iteration should improve it.\n"
-    "Rules:\n"
-    "- weakest_block is exactly one of preprocessing, feature_engineering,\n"
-    "  model_family, hyperparameters.\n"
-    "- rationale explains why that block is the weakest, citing the reported metrics,\n"
-    "  per-block durations or constraint results.\n"
-    "- diagnosis names the failure mode in one or two sentences.\n"
-    "- suggestions name only registry components; each carries a one-sentence\n"
-    "  rationale, and there are at most three.\n"
-    "- violated_constraints may only list constraints the report marks as failing.\n"
-    "- proposed_action is the single change the next planning step should make.\n"
-    "- confidence is your honest value in [0, 1].\n"
-    "You never write or execute code and never see raw data rows.\n"
-    "Reply with one JSON object matching the ReflectionOutput schema."
-)
+SYSTEM_PROMPT = """You are the Reflection Agent in the Neural Pilot system.
+You never write or execute code. You read a validation report for one pipeline (composite \
+score, its accuracy/latency/interpretability components, the constraint checks, and \
+per-block execution diagnostics) and the attempts already executed in this run. Identify \
+the single weakest block, say what is wrong, and propose at most one kind of change.
 
-_BLOCK_CATEGORIES: dict[str, tuple[str, ...]] = {
-    "preprocessing": ("encoder", "scaler"),
-    "feature_engineering": ("feature_engineering",),
-    "model_family": ("model_family",),
-    "hyperparameters": ("tuner",),
-}
-_DEFAULT_ACTIONS: dict[str, str] = {
-    "preprocessing": "change_preprocessing",
-    "feature_engineering": "change_feature_engineering",
-    "model_family": "change_model",
-    "hyperparameters": "expand_search",
-}
-_TOP_ATTEMPTS = 5
+weakest_block must be exactly one of: "preprocessing", "feature_engineering", \
+"model_family", "hyperparameters".
+proposed_action must be exactly one of: "change_model", "change_preprocessing", \
+"change_feature_engineering", "address_imbalance", "expand_search", "reduce_complexity", \
+"none". Use "none" when you have no change you can justify from the report.
+violated_constraints: only names of constraints that the report marks as failing. Never \
+name a constraint that passed.
+suggestions: concrete components from the registry, each {"category": encoder|scaler|\
+model_family|tuner|feature_engineering, "component": string, "params": object, \
+"rationale": string}. Do not repeat a configuration listed as already executed.
+
+Respond with ONLY a JSON object matching this schema, no prose, no markdown fences:
+{"weakest_block": string, "rationale": string, "diagnosis": string, \
+"violated_constraints": [string], "proposed_action": string, "suggestions": [object], \
+"expected_effect": string, "confidence": number}
+"""
 
 
-def reflect(
-    plan: PlanSpec,
-    validation: ValidationReport,
-    *,
-    execution: ExecutionResult | None = None,
-    previous_attempts: Sequence[AttemptSummary] = (),
-    iteration: int = 0,
-    llm: StructuredCaller | None = None,
-    metadata: Mapping[str, Any] | None = None,
-) -> ReflectionOutput:
-    """Analyse ``validation`` and return a checked ReflectionOutput."""
-    caller = llm or call_structured
-    prompt = _prompt(
-        plan,
-        validation,
-        execution=execution,
-        previous_attempts=previous_attempts,
-        iteration=iteration,
-    )
-    reply = caller(
-        prompt,
-        ReflectionOutput,
-        system=SYSTEM_PROMPT,
-        metadata={"agent": "reflection", "iteration": iteration, **dict(metadata or {})},
-    )
-    return guard_reflection(reply, plan=plan, validation=validation)
-
-
-# --- Prompt -----------------------------------------------------------------------
-
-
-def _prompt(
-    plan: PlanSpec,
-    validation: ValidationReport,
-    *,
-    execution: ExecutionResult | None,
-    previous_attempts: Sequence[AttemptSummary],
+def _user_prompt(
+    report: ValidationReport,
+    attempts: list[AttemptSummary],
     iteration: int,
+    budget_left_s: float | None,
+    unsupported: list[UnsupportedRecommendation],
 ) -> str:
-    sections = [
-        f"This is iteration {iteration}.",
-        _view.json_block(
-            "Plan that produced this attempt:",
-            plan.model_dump(mode="json"),
-        ),
-        _view.json_block(
-            "Measured validation report:",
-            validation.model_dump(mode="json"),
-        ),
-        _registry_section(),
-        _view.json_block(
-            "Attempts measured so far (do not propose one already tried):",
-            [_attempt(item) for item in previous_attempts[-_TOP_ATTEMPTS:]],
-        ),
+    diag_lines = [
+        f"- {d.block}: duration={d.duration_seconds:.3f}s, details={d.details}"
+        + (f", error={d.error}" if d.error else "")
+        for d in report.per_block_diagnostics
     ]
-    if execution is not None:
-        sections.insert(
-            4,
-            _view.json_block(
-                "Execution diagnostics:",
-                {
-                    "diagnostics": [
-                        item.model_dump(mode="json") for item in execution.diagnostics
-                    ],
-                    "fallbacks": list(execution.fallbacks),
-                    "plan_adjustments": list(execution.plan_adjustments),
-                },
-            ),
-        )
-    sections.append("Return one ReflectionOutput JSON object.")
-    return "\n\n".join(sections)
+    failing = [
+        f"- {r.name}: {r.explanation}" for r in report.constraint_results if not r.passed
+    ]
+    passing = [r.name for r in report.constraint_results if r.passed]
+    history = [
+        f"- {a.signature} (iteration {a.iteration}): {a.model_family}, CV {a.primary_metric}={a.cv_mean:.4f}, "
+        f"feasible={a.feasible}"
+        for a in attempts
+    ]
+    lines = [
+        f"iteration={iteration}",
+        f"budget_left_s={'unknown' if budget_left_s is None else round(budget_left_s, 1)}",
+        f"composite_score={report.composite_score:.4f}",
+        f"accuracy_norm={report.accuracy_norm:.4f}",
+        f"latency_norm={report.latency_norm:.4f}",
+        f"interp_norm={report.interp_norm:.4f}",
+        f"raw_metrics={report.raw_metrics}",
+        f"feasible={report.feasible}",
+        "failing_constraints:" if failing else "failing_constraints: none",
+        *failing,
+        f"passing_constraints={passing}",
+        "per_block_diagnostics:",
+        *diag_lines,
+        "attempts_executed_in_this_run:" if history else "attempts_executed_in_this_run: none",
+        *history,
+    ]
+    if unsupported:
+        lines.append("components_the_registry_could_not_use:")
+        lines += [f"- {u.category} '{u.requested}' ({u.reason})" for u in unsupported]
+    return "\n".join(lines) + "\n"
 
 
-def _registry_section() -> str:
-    lines = ["Registry names a suggestion may use:"]
-    for category in ("encoder", "scaler", "feature_engineering", "model_family", "tuner"):
-        lines.append(f"- {category}: {', '.join(registry.component_names(category))}")
-    return "\n".join(lines)
-
-
-def _attempt(item: AttemptSummary) -> dict[str, Any]:
-    return {
-        "signature": item.signature,
-        "iteration": item.iteration,
-        "model_family": item.model_family,
-        "preprocessing": list(item.preprocessing),
-        "feature_engineering": list(item.feature_engineering),
-        "tuning": item.tuning,
-        "cv_mean": item.cv_mean,
-        "cv_std": item.cv_std,
-        "feasible": item.feasible,
-    }
-
-
-# --- Deterministic guard ----------------------------------------------------------
-
-
-def guard_reflection(
-    reflection: ReflectionOutput,
-    *,
-    plan: PlanSpec,
-    validation: ValidationReport,
+def _with_constraint_guard(
+    first: ReflectionOutput,
+    retry: Callable[[], ReflectionOutput],
+    failing: list[str],
 ) -> ReflectionOutput:
-    """Strip proposals that cannot change anything, and note each removal."""
-    notes = list(reflection.guard_notes)
-    categories = _BLOCK_CATEGORIES[reflection.weakest_block]
-    kept: list[ReflectionSuggestion] = []
-    seen: set[tuple[str, str]] = set()
+    """Keep only the violated-constraint claims that match a failing constraint.
+    A mismatch is sent back once; the retry is used whatever it says."""
+    notes: list[str] = []
+    output = first
+    valid, invalid = split_violated_claims(output.violated_constraints, failing)
+    if invalid:
+        notes.append(f"constraint claims {invalid} did not match a failing constraint; asked again once")
+        output = retry()
+        valid, invalid = split_violated_claims(output.violated_constraints, failing)
+    if invalid:
+        notes.append(f"dropped constraint claims {invalid}: they do not match a failing constraint")
+    for note in notes:
+        logger.info("reflection guard: %s", note)
+    return output.model_copy(update={"violated_constraints": valid, "guard_notes": [*output.guard_notes, *notes]})
 
-    for suggestion in reflection.suggestions:
-        key = (suggestion.category, suggestion.component)
-        if key in seen:
-            continue
-        reason = _drop_reason(suggestion, plan, categories)
-        if reason is None:
-            kept.append(suggestion)
-            seen.add(key)
-        else:
-            notes.append(
-                f"dropped {suggestion.category} suggestion "
-                f"'{suggestion.component}': {reason}"
-            )
 
-    action = reflection.proposed_action
-    if action != "none" and not kept:
-        notes.append(
-            f"no suggestion can change the weakest block, so the proposed "
-            f"'{action}' action was dropped"
+@traced("reflection_agent", tags=["agent"])
+def reflect(
+    report: ValidationReport,
+    client: LLMClient | None = None,
+    *,
+    attempts: list[AttemptSummary] | None = None,
+    iteration: int = 1,
+    budget_left_s: float | None = None,
+    unsupported: list[UnsupportedRecommendation] | None = None,
+) -> ReflectionOutput:
+    client = client or get_default_client()
+    prompt = _user_prompt(report, list(attempts or []), iteration, budget_left_s, list(unsupported or []))
+    failing = failing_constraints(report.constraint_results)
+
+    def ask_again() -> ReflectionOutput:
+        note = (
+            "\nYour previous answer named violated_constraints that do not match the failing constraints. "
+            f"The failing constraints are: {failing or 'none'}. Answer again using only those names.\n"
         )
-        action = "none"
-    elif action == "none" and kept:
-        action = _DEFAULT_ACTIONS[reflection.weakest_block]  # type: ignore[assignment]
-        notes.append(f"proposed action set to '{action}' for the surviving suggestions")
+        return client.complete_json(SYSTEM_PROMPT, prompt + note, ReflectionOutput)
 
-    violated, constraint_notes = _violated(reflection.violated_constraints, validation)
-    notes.extend(constraint_notes)
-    return reflection.model_copy(
-        update={
-            "suggestions": kept,
-            "proposed_action": action,
-            "violated_constraints": violated,
-            "guard_notes": notes,
-        }
-    )
-
-
-def _drop_reason(
-    suggestion: ReflectionSuggestion,
-    plan: PlanSpec,
-    categories: tuple[str, ...],
-) -> str | None:
-    if suggestion.category not in categories:
-        return f"it changes {suggestion.category}, not the weakest block"
-    if suggestion.category == "model_family" and suggestion.component == plan.model_family:
-        return "the plan already uses this model family"
-    if suggestion.category == "tuner" and plan.tuning.component == "NoTuning":
-        return "the plan does not tune (NoTuning)"
-    if not registry.is_registered(suggestion.category, suggestion.component):  # type: ignore[arg-type]
-        return f"'{suggestion.component}' is not registered as {suggestion.category}"
-    return None
-
-
-def _violated(
-    names: Sequence[str], validation: ValidationReport
-) -> tuple[list[str], list[str]]:
-    failed = {result.name for result in validation.constraint_results if not result.passed}
-    kept = [name for name in names if name in failed]
-    notes = [
-        f"dropped constraint '{name}': the validation report does not show it failing"
-        for name in names
-        if name not in failed
-    ]
-    return kept, notes
+    first = client.complete_json(SYSTEM_PROMPT, prompt, ReflectionOutput)
+    return _with_constraint_guard(first, ask_again, failing)

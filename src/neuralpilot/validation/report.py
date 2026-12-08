@@ -1,116 +1,103 @@
-"""Assemble a ``ValidationReport`` and the Pareto front (§4.4, §5.7).
+"""Validation report builders (Phase 5, Deliverable 9.3-9.4).
 
-``build_report`` scores one measured attempt with ``scoring``, checks its
-constraint table with ``validation.constraints`` and returns the report the
-Reflection Agent reads. The report is feasible when every hard constraint
-passed; with no constraints it is always feasible.
+Two levels:
+- per attempt: `evaluate_attempt` attaches the constraint table and the
+  feasibility flag to the attempt's `ValidationReport`;
+- per run: `summarize_run` gives the feasible count, the Pareto front over
+  (primary metric, latency, interpretability), and, when nothing is
+  feasible, the closest attempt for each violated constraint.
 
-``pareto_front`` finds the feasible attempts nobody beats on all three
-objectives at once: higher CV score, lower latency and higher
-interpretability. Infeasible attempts are excluded, and the ordering is
-deterministic (CV mean descending, then latency, then signature).
+The Pareto front and the closest attempts are shown to the user; they do not
+choose the model. Selection is `selection.is_better`: feasible first, then
+the primary metric.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any
-
-from .. import scoring
-from ..schemas import (
-    AttemptResult,
-    AttemptSummary,
-    BlockDiagnostics,
-    Constraint,
-    ConstraintWeights,
-    ValidationReport,
-)
-from . import constraints as constraint_checks
-
-__all__ = ["build_report", "is_dominated", "pareto_front"]
+from ..engine.evaluation import greater_is_better
+from ..registry import get_interp_class
+from ..schemas import AttemptResult, AttemptSummary, ConstraintResult, RequirementSpec, ValidationReport
+from .constraints import check_constraints, is_feasible
 
 
-def build_report(
-    *,
-    attempt: AttemptResult,
-    metrics: Mapping[str, float],
-    model_family: str,
-    weights: ConstraintWeights | Mapping[str, float] | None = None,
-    constraints: Sequence[Constraint] = (),
-    block_diagnostics: Sequence[BlockDiagnostics] = (),
+def evaluate_attempt(
+    validation: ValidationReport, attempt: AttemptResult, requirement: RequirementSpec
 ) -> ValidationReport:
-    """Score ``attempt`` and check it against ``constraints``."""
-    breakdown = scoring.composite_score(
-        primary_metric=attempt.primary_metric,
-        primary_value=float(metrics.get(attempt.primary_metric, attempt.cv_score)),
-        latency_ms_per_1k=attempt.resources.latency_ms_per_1k,
-        model_family=model_family,
-        weights=weights,
+    results = check_constraints(
+        requirement.constraints, attempt, interp_class=get_interp_class(attempt.model_family)
     )
-    results = constraint_checks.check_constraints(
-        constraints, attempt, model_family=model_family, metrics=metrics
-    )
-    return ValidationReport(
-        composite_score=breakdown.composite_score,
-        accuracy_norm=breakdown.accuracy_norm,
-        latency_norm=breakdown.latency_norm,
-        interp_norm=breakdown.interp_norm,
-        raw_metrics=dict(metrics),
-        per_block_diagnostics=list(block_diagnostics),
-        primary_metric=attempt.primary_metric,
-        latency_ms_per_1k=attempt.resources.latency_ms_per_1k,
-        constraint_results=results,
-        feasible=constraint_checks.feasible(results),
-    )
+    return validation.model_copy(update={"constraint_results": results, "feasible": is_feasible(results)})
 
 
-def is_dominated(
-    candidate: AttemptSummary, others: Sequence[AttemptSummary]
-) -> bool:
-    """True when another attempt is at least as good on all three objectives."""
-    for other in others:
-        if other is candidate:
+def pareto_front(attempts: list[AttemptSummary]) -> list[str]:
+    """Signatures of attempts not beaten on every objective by another attempt.
+
+    Objectives: primary metric (higher is better, sign-adjusted), latency
+    (lower is better) and interpretability (higher is better)."""
+    points = {a.signature: _objectives(a) for a in attempts}
+    front = []
+    for signature, point in points.items():
+        dominated = any(
+            _dominates(other, point) for other_sig, other in points.items() if other_sig != signature
+        )
+        if not dominated:
+            front.append(signature)
+    return front
+
+
+def closest_per_violation(best: AttemptSummary | None, attempts: list[AttemptSummary]) -> dict[str, dict]:
+    """For each constraint the best attempt violates, the attempt that came
+    nearest to meeting it, so the user can see what a looser limit would cost."""
+    if best is None:
+        return {}
+    closest: dict[str, dict] = {}
+    for violated in (r for r in best.constraint_results if not r.passed):
+        ranked = sorted(attempts, key=lambda a: (_gap(_result(a, violated.name)), -a.cv_mean))
+        if not ranked:
             continue
-        at_least_as_good = (
-            other.cv_mean >= candidate.cv_mean
-            and other.interp_norm >= candidate.interp_norm
-            and other.latency_ms_per_1k <= candidate.latency_ms_per_1k
-        )
-        strictly_better = (
-            other.cv_mean > candidate.cv_mean
-            or other.interp_norm > candidate.interp_norm
-            or other.latency_ms_per_1k < candidate.latency_ms_per_1k
-        )
-        if at_least_as_good and strictly_better:
-            return True
-    return False
-
-
-def pareto_front(
-    attempts: Sequence[AttemptSummary],
-) -> list[dict[str, Any]]:
-    """The non-dominated feasible attempts, deterministically ordered."""
-    feasible_attempts = [attempt for attempt in attempts if attempt.feasible]
-    front = [
-        attempt
-        for attempt in feasible_attempts
-        if not is_dominated(attempt, feasible_attempts)
-    ]
-    front.sort(
-        key=lambda attempt: (
-            -attempt.cv_mean,
-            attempt.latency_ms_per_1k,
-            attempt.signature,
-        )
-    )
-    return [
-        {
-            "signature": attempt.signature,
-            "iteration": attempt.iteration,
-            "cv_mean": attempt.cv_mean,
-            "interp_norm": attempt.interp_norm,
-            "latency_ms_per_1k": attempt.latency_ms_per_1k,
-            "composite_score": attempt.composite_score,
+        winner = ranked[0]
+        result = _result(winner, violated.name)
+        closest[violated.name] = {
+            "signature": winner.signature,
+            "model_family": winner.model_family,
+            "measured": result.measured if result else None,
+            "threshold": violated.threshold,
+            "passed": bool(result and result.passed),
         }
-        for attempt in front
-    ]
+    return closest
+
+
+def summarize_run(attempts: list[AttemptSummary], best: AttemptSummary | None) -> dict:
+    return {
+        "attempt_count": len(attempts),
+        "feasible_count": sum(1 for a in attempts if a.feasible),
+        "pareto_front": pareto_front(attempts),
+        "best_feasible": bool(best and best.feasible),
+        "constraint_table": [r.model_dump() for r in best.constraint_results] if best else [],
+        "closest_per_violation": closest_per_violation(best, attempts),
+    }
+
+
+def _objectives(attempt: AttemptSummary) -> tuple[float, float, float]:
+    metric = attempt.cv_mean if greater_is_better(attempt.primary_metric) else -attempt.cv_mean
+    return metric, -attempt.latency_ms_per_1k, attempt.interp_norm
+
+
+def _dominates(a: tuple[float, float, float], b: tuple[float, float, float]) -> bool:
+    return all(x >= y for x, y in zip(a, b)) and any(x > y for x, y in zip(a, b))
+
+
+def _result(attempt: AttemptSummary, name: str) -> ConstraintResult | None:
+    return next((r for r in attempt.constraint_results if r.name == name), None)
+
+
+def _gap(result: ConstraintResult | None) -> float:
+    """0 when the constraint passes; otherwise how far the measurement is from it."""
+    if result is None:
+        return float("inf")
+    if result.passed:
+        return 0.0
+    if not isinstance(result.measured, (int, float)) or not isinstance(result.threshold, (int, float)):
+        return 1.0
+    scale = abs(float(result.threshold)) or 1.0
+    return abs(float(result.measured) - float(result.threshold)) / scale

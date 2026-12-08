@@ -1,152 +1,99 @@
-"""Multi-objective scoring of one measured attempt (§4.4, §5.5).
+"""Multi-Objective Validation (§4.4) — deterministic weighted-sum scoring.
 
-    score = w_acc·accuracy_norm + w_lat·(1 − latency_norm) + w_interp·interp_norm
+    score = w_acc * accuracy_norm + w_lat * (1 - latency_norm) + w_interp * interp_norm
 
-The weights come from the Requirement Understanding Agent and are normalized
-(``ConstraintWeights.normalized``) so the three always sum to one. Every term
-is a pure function of measured values — no LLM, no randomness — so the same
-attempt scores the same way in every iteration and every run.
+No LLM involvement. Weights come from the Requirement Understanding Agent
+output; everything else is computed from execution results.
 
-- ``accuracy_norm`` maps the primary metric into [0, 1]. Accuracy, balanced
-  accuracy, weighted/macro F1, ROC AUC and R² are already on that scale and
-  are clipped (a negative R² scores 0). Error metrics (RMSE, MAE) use
-  ``1 / (1 + value)``: zero error scores 1 and the score decreases
-  monotonically, bounded below by 0.
-- ``latency_norm`` is ms per 1,000 predicted rows divided by the fixed
-  reference ``config.LATENCY_REFERENCE_MS_PER_1K``, so scores are comparable
-  across iterations and runs. It is deliberately not clamped: a latency above
-  the reference makes the latency term negative, and two attempts stay
-  correctly ordered.
-- ``interp_norm`` is looked up in ``config.INTERPRETABILITY_TABLE`` by the
-  interpretability class the registry records for the model family
-  (``linear``/``tree`` 1.0 down to ``deep`` 0.1).
-
-The composite score is not clamped either; a negative score is the honest
-result of an extremely slow model.
+latency_norm uses absolute latency (ms per 1 000 predicted rows) against a
+fixed reference, so the same attempt gets the same score in any iteration.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from . import config
+from .registry import get_interp_class
+from .schemas import BlockDiagnostics, ConstraintWeights, ProblemType, ValidationReport
 
-from . import config, registry
-from .schemas import ConstraintWeights
-
-__all__ = [
-    "MAXIMIZE_METRICS",
-    "MINIMIZE_METRICS",
-    "ScoreBreakdown",
-    "accuracy_norm",
-    "composite_score",
-    "interpretability_class",
-    "interpretability_norm",
-    "latency_norm",
-]
-
-MAXIMIZE_METRICS = (
-    "accuracy",
-    "balanced_accuracy",
-    "f1_weighted",
-    "f1_macro",
-    "roc_auc",
-    "r2",
-)
-MINIMIZE_METRICS = ("rmse", "mae")
+DEFAULT_INTERP_NORM = 0.5  # unknown model family — neither rewarded nor punished
 
 
-@dataclass(frozen=True)
-class ScoreBreakdown:
-    """One attempt's score plus the normalized terms it was built from."""
+def _accuracy_norm(
+    raw_metrics: dict[str, float], problem_type: ProblemType, primary_metric: str | None = None
+) -> float:
+    # rmse/mae are unbounded errors, not [0, 1] scores — fall through for those.
+    if primary_metric in raw_metrics and primary_metric not in ("rmse", "mae"):
+        return max(0.0, min(1.0, float(raw_metrics[primary_metric])))
 
-    composite_score: float
-    accuracy_norm: float
-    latency_norm: float
-    interp_norm: float
-    weights: ConstraintWeights
+    if problem_type == "classification":
+        value = raw_metrics.get("f1", raw_metrics.get("accuracy"))
+        if value is None:
+            raise ValueError("raw_metrics must contain 'f1' or 'accuracy' for classification")
+        return max(0.0, min(1.0, float(value)))
 
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "composite_score": float(self.composite_score),
-            "accuracy_norm": float(self.accuracy_norm),
-            "latency_norm": float(self.latency_norm),
-            "interp_norm": float(self.interp_norm),
-            "constraint_weights": self.weights.model_dump(),
-        }
+    # regression: normalized R², clipped into [0, 1] since R² can be negative
+    r2 = raw_metrics.get("r2")
+    if r2 is not None:
+        return max(0.0, min(1.0, float(r2)))
 
-
-def accuracy_norm(primary_metric: str, value: float) -> float:
-    """Map the primary metric onto [0, 1] (higher is better)."""
-    number = float(value)
-    if primary_metric in MAXIMIZE_METRICS:
-        return _clamp(number)
-    if primary_metric in MINIMIZE_METRICS:
-        # Zero error scores 1; the transform is monotone and non-negative.
-        return 1.0 / (1.0 + max(number, 0.0))
-    known = ", ".join(MAXIMIZE_METRICS + MINIMIZE_METRICS)
-    raise ValueError(f"unknown primary metric '{primary_metric}' (known: {known})")
+    # fall back to normalized RMSE if R² wasn't supplied: 1 / (1 + RMSE)
+    rmse = raw_metrics.get("rmse")
+    if rmse is None:
+        raise ValueError("raw_metrics must contain 'r2' or 'rmse' for regression")
+    return 1.0 / (1.0 + max(0.0, float(rmse)))
 
 
-def latency_norm(latency_ms_per_1k: float) -> float:
-    """Latency against the fixed reference; not clamped (see module docstring)."""
-    reference = float(config.LATENCY_REFERENCE_MS_PER_1K)
+def _latency_norm(latency_ms_per_1k: float) -> float:
+    reference = config.LATENCY_REFERENCE_MS_PER_1K
     if reference <= 0:
-        raise ValueError("config.LATENCY_REFERENCE_MS_PER_1K must be positive")
-    return max(float(latency_ms_per_1k), 0.0) / reference
+        return 0.0
+    return max(0.0, min(1.0, latency_ms_per_1k / reference))
 
 
-def interpretability_class(model_family: str) -> str:
-    """Interpretability class the registry records for the model family.
-
-    A registered family without a class is treated as ``deep``: the most
-    conservative classification, so it cannot claim an explainability score.
-    """
-    spec = registry.get_component("model_family", model_family)
-    return spec.interpretability or "deep"
+def _interp_norm(model_family: str) -> float:
+    interp_class = get_interp_class(model_family)
+    if interp_class is None:
+        return DEFAULT_INTERP_NORM
+    return config.INTERPRETABILITY_TABLE.get(interp_class, DEFAULT_INTERP_NORM)
 
 
-def interpretability_norm(model_family: str) -> float:
-    """Configured score of the family's interpretability class (0.0 if unknown)."""
-    class_name = interpretability_class(model_family)
-    return float(config.INTERPRETABILITY_TABLE.get(class_name, 0.0))
-
-
-def composite_score(
+def compute_validation(
     *,
-    primary_metric: str,
-    primary_value: float,
+    raw_metrics: dict[str, float],
     latency_ms_per_1k: float,
     model_family: str,
-    weights: ConstraintWeights | Mapping[str, float] | None = None,
-) -> ScoreBreakdown:
-    """Score an attempt whose primary metric, latency and family are measured."""
-    resolved = _weights(weights)
-    accuracy = accuracy_norm(primary_metric, primary_value)
-    latency = latency_norm(latency_ms_per_1k)
-    interp = interpretability_norm(model_family)
-    score = (
-        resolved.accuracy * accuracy
-        + resolved.latency * (1.0 - latency)
-        + resolved.interpretability * interp
-    )
-    return ScoreBreakdown(
-        composite_score=float(score),
-        accuracy_norm=float(accuracy),
-        latency_norm=float(latency),
-        interp_norm=float(interp),
-        weights=resolved,
+    problem_type: ProblemType,
+    weights: ConstraintWeights,
+    per_block_diagnostics: list[BlockDiagnostics],
+    primary_metric: str | None = None,
+) -> ValidationReport:
+    w = weights.normalized()
+
+    accuracy_norm = _accuracy_norm(raw_metrics, problem_type, primary_metric)
+    latency_norm = _latency_norm(latency_ms_per_1k)
+    interp_norm = _interp_norm(model_family)
+
+    composite_score = (
+        w.accuracy * accuracy_norm + w.latency * (1 - latency_norm) + w.interpretability * interp_norm
     )
 
+    return ValidationReport(
+        composite_score=composite_score,
+        accuracy_norm=accuracy_norm,
+        latency_norm=latency_norm,
+        interp_norm=interp_norm,
+        raw_metrics=raw_metrics,
+        per_block_diagnostics=per_block_diagnostics,
+        primary_metric=primary_metric,
+        latency_ms_per_1k=latency_ms_per_1k,
+    )
 
-def _weights(
-    weights: ConstraintWeights | Mapping[str, float] | None,
-) -> ConstraintWeights:
-    if weights is None:
-        return ConstraintWeights().normalized()
-    if isinstance(weights, ConstraintWeights):
-        return weights.normalized()
-    return ConstraintWeights(**dict(weights)).normalized()
 
-
-def _clamp(value: float) -> float:
-    return float(min(max(value, 0.0), 1.0))
+def should_generate_shap(weights: ConstraintWeights, weight_confidence: float) -> bool:
+    """SHAP generation is gated on interpretability being explicitly requested,
+    not on the composite score (§4.4): a high, confidently-stated
+    interpretability weight means the user asked for it explicitly.
+    """
+    return weight_confidence >= config.WEIGHT_CONFIDENCE_THRESHOLD and weights.interpretability > (
+        config.DEFAULT_CONSTRAINT_WEIGHTS["interpretability"] + 1e-9
+    )

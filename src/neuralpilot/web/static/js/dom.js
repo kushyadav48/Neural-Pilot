@@ -1,41 +1,32 @@
-/* Small DOM helpers shared by the console modules. */
+/** Every lookup here is a contract with index.html. When one breaks, name the
+ *  element: "Cannot read properties of null" names nothing, and the usual
+ *  cause — a script left over from an older version of the page — is invisible
+ *  from that message alone. */
+export const $ = (id) => {
+  const element = document.getElementById(id);
+  if (!element) {
+    throw Error(`The page is missing #${id}. Reload with Ctrl+Shift+R to pick up the current scripts.`);
+  }
+  return element;
+};
 
-export const $ = (selector, root = document) => root.querySelector(selector);
-export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
-
-export function esc(value) {
-  return String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+// `hidden` (not a class) so the [hidden] rule in the stylesheet always wins.
+export function show(elOrId) {
+  const el = typeof elOrId === 'string' ? $(elOrId) : elOrId;
+  el.hidden = false;
 }
 
-export function show(node, visible = true) {
-  if (node) node.hidden = !visible;
+export function hide(elOrId) {
+  const el = typeof elOrId === 'string' ? $(elOrId) : elOrId;
+  el.hidden = true;
 }
 
-export function setText(node, value) {
-  if (node) node.textContent = value == null ? "" : String(value);
-}
-
-export function clear(node) {
-  if (!node) return;
-  while (node.firstChild) node.removeChild(node.firstChild);
-}
-
-let toastTimer = null;
-
-export function toast(message, kind = "info") {
-  const node = $("#toast");
-  if (!node) return;
-  node.textContent = message;
-  node.className = `toast${kind === "error" ? " is-error" : kind === "success" ? " is-success" : ""}`;
-  node.hidden = false;
-  if (toastTimer) window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => {
-    node.hidden = true;
-    toastTimer = null;
-  }, 4200);
+export function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[char]));
 }

@@ -1,102 +1,98 @@
-"""Deterministic decision guardrails applied after the Decision Agent.
+"""Deterministic routing after reflection (Phase 9, Deliverable 6.4).
 
-The Decision Agent (`agents.decision_agent`) is already a rule table, so the
-guardrails here are the orchestrator's own invariants over the *graph state*,
-not a second opinion about scores. They exist so a bug in a transcript (or a
-future LLM-backed decision step) cannot:
+This replaces the LLM Decision Agent. Every input it used was numeric or a
+claim the guards had already checked, so the rule is written out here and
+tested as a table. The reflection is an input to the rule, not the verdict.
 
-- accept a run that has no completed attempt, or an infeasible best attempt;
-- refine without a reflected proposal, or refine an iteration that never ran;
-- continue past the iteration cap, the wall-clock budget or a cancellation;
-- replan forever with no measurable candidate.
+Order of the rules (the first that applies wins):
+1. cancelled by the user -> stop (forced)
+2. compute budget used up -> stop (forced)
+3. iteration cap reached -> stop (forced)
+4. the best attempt meets the hard constraints, the run has finished at
+   least two iterations (so accept always rests on a measured change), and
+   either nothing is proposed or the last change gained less than the plateau
+   threshold -> accept
+5. plateau on the score or the weakest block -> stop (forced)
+6. the reflection proposed a change -> refine (the planner revises the block)
+7. otherwise -> replan (the planner chooses a different strategy)
 
-Each guard returns a `DecisionOutput` with the new outcome and the reason, and
-every change it makes is visible in `rationale`. `should_continue` is the single
-place that turns an outcome into "another iteration" or "finalize".
+An infeasible best attempt is never accepted, so the run keeps searching until
+a guardrail stops it. Repeated signatures are excluded by plan resolution.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
-
 from .. import config
-from ..schemas import DecisionOutput, ReflectionOutput
-
-__all__ = ["guard_decision", "proposal_present", "should_continue"]
-
-_CONTINUE = ("refine", "replan")
+from ..plateau import detect_plateau, relative_improvement_pct
+from ..schemas import DecisionOutput, ProposedAction
 
 
-def proposal_present(reflection: ReflectionOutput | None) -> bool:
-    """Whether a checked reflection asks for a concrete, actionable change."""
-    if reflection is None:
-        return False
-    return reflection.proposed_action != "none" and bool(reflection.suggestions)
-
-
-def guard_decision(
-    decision: DecisionOutput, *, state: Mapping[str, Any]
+def decide_route(
+    *,
+    cancelled: bool,
+    budget_exhausted: bool,
+    iteration: int,
+    max_iterations: int,
+    best_feasible: bool,
+    score_history: list[float],
+    weakest_block_history: list[str],
+    proposed_action: ProposedAction,
 ) -> DecisionOutput:
-    """Apply the orchestration invariants to ``decision``."""
-    iteration = int(state.get("iteration") or 0)
-    max_iterations = int(state.get("max_iterations") or config.MAX_ITERATIONS)
-    best = state.get("best")
-    reflection = state.get("reflection")
-    stop_reason = str(state.get("stop_requested") or "")
-
-    if state.get("cancelled") or stop_reason == "cancelled":
-        return _forced(decision, "the run was cancelled by the user")
-    if stop_reason == "budget":
-        return _forced(decision, "the run's compute budget is exhausted")
-    if stop_reason == "iteration_cap" or iteration >= max_iterations:
-        return _forced(
-            decision,
-            f"iteration {iteration} reached the cap of {max_iterations}, so the run stops",
+    if cancelled:
+        return DecisionOutput(decision="stop", rationale="Run cancelled by user.", forced=True)
+    if budget_exhausted:
+        return DecisionOutput(
+            decision="stop",
+            rationale="Guardrail: the run's compute budget is exhausted; finalizing the best attempt so far.",
+            forced=True,
+        )
+    if iteration >= max_iterations:
+        return DecisionOutput(
+            decision="stop",
+            rationale=f"Guardrail: iteration_count ({iteration}) >= max_iterations ({max_iterations}).",
+            forced=True,
         )
 
-    if decision.decision == "accept":
-        if best is None:
-            return _forced(decision, "there is no completed attempt to accept")
-        if not best.validation.feasible:
-            return _change(
-                decision,
-                "replan",
-                "the best attempt violates a hard constraint, so it cannot be accepted",
-            )
-        return decision
+    if best_feasible and iteration >= 2 and _accepts(score_history, proposed_action):
+        return DecisionOutput(decision="accept", rationale=_accept_reason(score_history, proposed_action))
 
-    if decision.decision in _CONTINUE:
-        if best is None and state.get("attempts"):
-            return _forced(decision, "no completed attempt is available to improve")
-        if decision.decision == "refine":
-            if not proposal_present(reflection):
-                return _change(
-                    decision,
-                    "replan",
-                    "no checked reflection proposed a change, so the pipeline is re-planned",
-                )
-            if state.get("plan") is None:
-                return _change(
-                    decision,
-                    "replan",
-                    "there is no executed plan to refine, so the pipeline is re-planned",
-                )
-        if iteration >= max_iterations:  # pragma: no cover - guarded above
-            return _forced(decision, f"iteration {iteration} reached the cap")
-        return decision
+    if detect_plateau(score_history, weakest_block_history):
+        return DecisionOutput(
+            decision="stop",
+            rationale=f"Guardrail: plateau detected (score gain under {config.PLATEAU_SCORE_DELTA_PCT:g}% over "
+            f"the last {config.PLATEAU_LOOKBACK_ITERS} iterations, or the same weakest block with no net gain).",
+            forced=True,
+        )
 
-    return decision
+    if proposed_action != "none":
+        return DecisionOutput(
+            decision="refine",
+            rationale=f"The reflection proposed '{proposed_action}' and the change is untried; revising that block.",
+        )
+    return DecisionOutput(
+        decision="replan",
+        rationale="No untried change was proposed; the planner should choose a different strategy.",
+    )
 
 
-def should_continue(decision: DecisionOutput | None) -> bool:
-    """Whether the run measures another iteration after this decision."""
-    return decision is not None and decision.decision in _CONTINUE
+def _accepts(score_history: list[float], proposed_action: ProposedAction) -> bool:
+    if proposed_action == "none":
+        return True
+    return _last_gain_pct(score_history) < config.PLATEAU_SCORE_DELTA_PCT
 
 
-def _forced(decision: DecisionOutput, rationale: str) -> DecisionOutput:
-    return DecisionOutput(decision="stop", rationale=rationale, forced=True)
+def _last_gain_pct(score_history: list[float]) -> float:
+    """Relative change of the planner's score over the last iteration (0 when there is no history)."""
+    if len(score_history) < 2:
+        return 0.0
+    return relative_improvement_pct(score_history[-2], score_history[-1])
 
 
-def _change(decision: DecisionOutput, outcome: str, rationale: str) -> DecisionOutput:
-    return DecisionOutput(decision=outcome, rationale=rationale, forced=False)  # type: ignore[arg-type]
+def _accept_reason(score_history: list[float], proposed_action: ProposedAction) -> str:
+    if proposed_action == "none":
+        return "The best attempt meets the hard constraints and the reflection proposes no further change."
+    gain = _last_gain_pct(score_history)
+    return (
+        f"The best attempt meets the hard constraints and the last iteration gained {gain:+.2f}% "
+        f"(under {config.PLATEAU_SCORE_DELTA_PCT:g}%), so further search is not expected to help."
+    )

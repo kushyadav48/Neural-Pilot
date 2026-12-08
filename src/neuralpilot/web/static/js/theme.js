@@ -1,34 +1,68 @@
-/* Light/dark theme, stored locally, applied before the first render. */
+const STORAGE_KEY = 'neuralpilot-theme';
+const REVEAL_MS = 380;
+const REVEAL_EASE = 'cubic-bezier(.22,.7,.26,1)';
 
-const KEY = "neuralpilot-theme";
+function iconFor(mode) {
+  // The button shows the mode it switches *to*.
+  return mode === 'dark' ? 'i-sun' : 'i-moon';
+}
 
-function apply(theme) {
-  document.documentElement.dataset.theme = theme;
-  const meta = document.querySelector('meta[name="color-scheme"]');
-  if (meta) meta.content = theme;
+function applyTheme(mode) {
+  document.documentElement.dataset.theme = mode;
+  const next = mode === 'dark' ? 'light' : 'dark';
+  document.querySelectorAll('.theme-btn').forEach((button) => {
+    button.innerHTML = `<svg class="i"><use href="#${iconFor(mode)}"/></svg>`;
+    button.setAttribute('aria-label', `Switch to ${next} theme`);
+  });
+  // The logo is recoloured by the server for each theme.
+  document.querySelectorAll('[data-logo]').forEach((logo) => {
+    logo.src = `/logo.svg?theme=${mode}`;
+  });
+}
+
+function currentTheme() {
+  return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+}
+
+function revealFromButton(event, mode) {
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (!document.startViewTransition || reduceMotion) {
+    applyTheme(mode);
+    return;
+  }
+
+  const rect = event.currentTarget.getBoundingClientRect();
+  const x = rect.left + rect.width / 2;
+  const y = rect.top + rect.height / 2;
+  const radius = Math.hypot(
+    Math.max(x, window.innerWidth - x),
+    Math.max(y, window.innerHeight - y),
+  );
+
+  const transition = document.startViewTransition(() => applyTheme(mode));
+  transition.ready.then(() => {
+    document.documentElement.animate(
+      {
+        clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${radius}px at ${x}px ${y}px)`],
+      },
+      {
+        duration: REVEAL_MS,
+        easing: REVEAL_EASE,
+        pseudoElement: '::view-transition-new(root)',
+      },
+    );
+  });
 }
 
 export function initTheme() {
-  let stored = null;
-  try {
-    stored = window.localStorage.getItem(KEY);
-  } catch {
-    stored = null;
-  }
-  const preferred = window.matchMedia("(prefers-color-scheme: light)").matches
-    ? "light"
-    : "dark";
-  apply(stored === "light" || stored === "dark" ? stored : preferred);
+  const savedTheme = localStorage.getItem(STORAGE_KEY);
+  applyTheme(savedTheme === 'light' ? 'light' : 'dark');
 
-  document.addEventListener("click", (event) => {
-    if (!event.target.closest("[data-theme-toggle]")) return;
-    const next =
-      document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-    apply(next);
-    try {
-      window.localStorage.setItem(KEY, next);
-    } catch {
-      /* storage can be unavailable; the session theme still applies */
-    }
+  document.querySelectorAll('.theme-btn').forEach((button) => {
+    button.onclick = (event) => {
+      const mode = currentTheme() === 'dark' ? 'light' : 'dark';
+      localStorage.setItem(STORAGE_KEY, mode);
+      revealFromButton(event, mode);
+    };
   });
 }

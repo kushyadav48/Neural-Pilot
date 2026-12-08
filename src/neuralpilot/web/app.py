@@ -1,454 +1,356 @@
-"""FastAPI application: the single-page console and its JSON API.
+"""Minimal web UI (§7, §9) — usable by non-technical users.
 
-Routes mirror the workflow, so every action the console offers is a real
-request:
-
-- ``POST /api/datasets`` uploads and validates a CSV
-- ``GET  /api/datasets/{id}`` returns its validated description
-- ``POST /api/runs`` creates a run and starts it in a background thread
-- ``GET  /api/runs`` lists runs for the rail
-- ``GET  /api/runs/{id}`` returns status, progress, activity, metrics and history
-- ``GET  /api/runs/{id}/progress`` and ``/activity`` are the live slices
-- ``POST /api/runs/{id}/clarify`` answers the run's one question
-- ``POST /api/runs/{id}/cancel`` / ``/retry`` control the run
-- ``GET  /api/runs/{id}/report`` returns the measured final report
-- ``GET  /api/runs/{id}/model`` downloads the saved pipeline
-
-Assets are served under a content-hashed prefix so a browser never mixes an old
-stylesheet or module with a new page. There is no build step and no frontend
-framework.
+One page: upload a dataset + describe the goal in plain English, answer
+the single clarifying question if asked, watch iterations progress, see
+the final report. Runs execute in a background thread; the frontend polls
+for status.
 """
 
 from __future__ import annotations
 
 import hashlib
-import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+import shutil
+import threading
+import uuid
 from pathlib import Path
-from typing import Any, NoReturn
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi import Depends, FastAPI, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
-from starlette.concurrency import run_in_threadpool
-from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .. import __version__, config
-from ..errors import NeuralPilotError
-from .datasets import MAX_UPLOAD_BYTES, DatasetNotFoundError, DatasetStore
-from .manager import RUN_ID_PATTERN, RunManager, RunNotFoundError, RunStateError
-from .views import (
-    build_activity,
-    duration_seconds,
-    progress_of,
-    status_payload,
-)
+from .. import config
+from ..accounts import AccountStore, OwnedRun, User
+from ..agents.requirement_agent import InvalidClarification
+from ..engine import DatasetLoadError
+from ..orchestrator import RunState, apply_clarification, create_run, run_to_completion
+from . import history
+from .auth import current_user, get_accounts, router as auth_router
 
-__all__ = ["app", "create_app"]
+app = FastAPI(title="Neural Pilot")
+app.include_router(auth_router)
 
-logger = logging.getLogger(__name__)
-
-STATIC_DIR = Path(__file__).parent / "static"
+_STATIC_DIR = Path(__file__).parent / "static"
+_LOGO_PATH = Path(__file__).resolve().parents[3] / "media" / "Logo.svg"
+_FAVICON_PATH = Path(__file__).resolve().parents[3] / "media" / "favicon.svg"
 
 
-class RunCreate(BaseModel):
-    """The new-run form's payload."""
+class _NoStoreStatic(StaticFiles):
+    """The page and its modules are one unit: the HTML names the element ids the
+    modules look up. A browser holding a cached module while the page has moved
+    on throws on the first element that page no longer has, so nothing here is
+    ever stored."""
 
-    dataset_id: str = Field(min_length=32, max_length=32)
-    goal: str = Field(min_length=3, max_length=4000)
-    budget_s: float | None = None
-    max_iterations: int | None = None
-
-
-class ClarifyRequest(BaseModel):
-    answer: str = Field(min_length=1, max_length=500)
-
-
-class VersionedAssets(StaticFiles):
-    """Serve ``/assets/<version>/<path>`` and 404 any other version prefix."""
-
-    def __init__(self, directory: str | Path, version: str) -> None:
-        super().__init__(directory=str(directory), html=False)
-        self.version = version
-
-    async def get_response(self, path: str, scope: Any) -> Any:  # type: ignore[override]
-        # StaticFiles normalises the path with os.path first, so Windows turns
-        # the separators into backslashes before this runs.
-        normalized = str(path).replace("\\", "/").lstrip("/")
-        prefix, _, rest = normalized.partition("/")
-        if prefix != self.version or not rest:
-            raise HTTPException(status_code=404, detail="asset not found")
-        response = await super().get_response(rest, scope)
-        response.headers["cache-control"] = "public, max-age=31536000, immutable"
+    async def get_response(self, path: str, scope):  # type: ignore[override]
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-store"
         return response
 
 
-def _asset_version(directory: Path) -> str:
-    digest = hashlib.sha256()
-    for path in sorted(directory.rglob("*")):
-        if not path.is_file() or path.name == "index.html":
-            continue
-        digest.update(path.relative_to(directory).as_posix().encode("utf-8"))
-        try:
-            digest.update(path.read_bytes())
-        except OSError:
-            continue
-    return digest.hexdigest()[:12]
+app.mount("/static", _NoStoreStatic(directory=_STATIC_DIR), name="static")
 
 
-def create_app(
-    *,
-    manager: RunManager | None = None,
-    data_dir: str | Path | None = None,
-    static_dir: str | Path | None = None,
-) -> FastAPI:
-    """Build the application; tests inject their own manager and directories."""
-    static = Path(static_dir) if static_dir is not None else STATIC_DIR
-    version = _asset_version(static)
-    index_html = (static / "index.html").read_text(encoding="utf-8").replace(
-        "__ASSET_VERSION__", version
-    )
+def _asset_version() -> str:
+    """A fingerprint of every file the page loads.
 
-    @asynccontextmanager
-    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-        yield
-        application.state.manager.close()
-
-    application = FastAPI(
-        title="Neural Pilot",
-        version=__version__,
-        docs_url="/api/docs",
-        openapi_url="/api/openapi.json",
-        lifespan=lifespan,
-    )
-    application.state.manager = manager or RunManager()
-    application.state.datasets = DatasetStore(data_dir)
-    application.state.static_dir = static
-    application.state.index_html = index_html
-
-    # --- Error shape ---------------------------------------------------------
-
-    @application.exception_handler(NeuralPilotError)
-    async def neuralpilot_error(_request: Request, exc: NeuralPilotError) -> JSONResponse:
-        return JSONResponse(status_code=400, content={"error": exc.to_dict()})
-
-    @application.exception_handler(DatasetNotFoundError)
-    async def dataset_not_found(_request: Request, exc: DatasetNotFoundError) -> JSONResponse:
-        return _error(404, "dataset_not_found", str(exc))
-
-    @application.exception_handler(RunNotFoundError)
-    async def run_not_found(_request: Request, exc: RunNotFoundError) -> JSONResponse:
-        return _error(404, "run_not_found", str(exc))
-
-    @application.exception_handler(RunStateError)
-    async def run_state_error(_request: Request, exc: RunStateError) -> JSONResponse:
-        return _error(409, "run_state_error", str(exc))
-
-    @application.exception_handler(LookupError)
-    async def lookup_error(_request: Request, exc: LookupError) -> JSONResponse:
-        return _error(404, "not_found", str(exc) or "the resource was not found")
-
-    @application.exception_handler(StarletteHTTPException)
-    async def http_error(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
-        detail = exc.detail
-        if isinstance(detail, dict) and "message" in detail:
-            return JSONResponse(status_code=exc.status_code, content={"error": detail})
-        return _error(exc.status_code, "http_error", str(detail))
-
-    @application.exception_handler(RequestValidationError)
-    async def validation_error(
-        _request: Request, exc: RequestValidationError
-    ) -> JSONResponse:
-        errors = exc.errors()
-        message = "The request is invalid."
-        if errors:
-            location = ".".join(str(part) for part in errors[0].get("loc", []) if part != "body")
-            message = f"{location}: {errors[0].get('msg', message)}".strip(": ")
-        return _error(422, "invalid_request", message)
-
-    @application.exception_handler(ValueError)
-    async def value_error(_request: Request, exc: ValueError) -> JSONResponse:
-        return _error(400, "invalid_request", str(exc) or "the request is invalid")
-
-    @application.exception_handler(Exception)
-    async def unexpected_error(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception("unhandled error on %s", request.url.path)
-        return _error(500, "internal_error", "the server hit an unexpected error")
-
-    # --- Pages and assets ----------------------------------------------------
-
-    @application.get("/", include_in_schema=False)
-    def index() -> HTMLResponse:
-        return HTMLResponse(
-            application.state.index_html, headers={"cache-control": "no-store"}
-        )
-
-    application.mount("/assets", VersionedAssets(static, version), name="assets")
-
-    @application.get("/logo.svg", include_in_schema=False)
-    def logo() -> FileResponse:
-        return FileResponse(application.state.static_dir / "logo.svg", media_type="image/svg+xml")
-
-    @application.get("/favicon.svg", include_in_schema=False)
-    def favicon() -> FileResponse:
-        return FileResponse(
-            application.state.static_dir / "favicon.svg", media_type="image/svg+xml"
-        )
-
-    # --- Runtime configuration ----------------------------------------------
-
-    @application.get("/api/config")
-    def runtime_config() -> dict[str, Any]:
-        return {
-            "version": __version__,
-            "model": config.active_llm_model(),
-            "llm_source": config.LLM_SOURCE,
-            "budget": {
-                "min_s": config.RUN_BUDGET_MIN_S,
-                "max_s": config.RUN_BUDGET_MAX_S,
-                "default_s": config.RUN_BUDGET_S,
-                "step_s": 15 * 60,
-            },
-            "iterations": {
-                "min": config.MAX_ITERATIONS_MIN,
-                "max": config.MAX_ITERATIONS_MAX,
-                "default": config.MAX_ITERATIONS,
-            },
-            "limits": {
-                "max_rows": config.MAX_ROWS,
-                "max_cols": config.MAX_COLS,
-                "max_upload_bytes": MAX_UPLOAD_BYTES,
-            },
-            "shap": bool(config.SHAP_ENABLED),
-        }
-
-    # --- Datasets ------------------------------------------------------------
-
-    @application.post("/api/datasets", status_code=201)
-    async def upload_dataset(
-        request: Request, file: UploadFile = File(...)  # noqa: B008 - FastAPI form
-    ) -> dict[str, Any]:
-        store: DatasetStore = request.app.state.datasets
-        try:
-            record = await run_in_threadpool(store.save, file.filename, file.file)
-        finally:
-            await file.close()
-        return _public_dataset(record)
-
-    @application.get("/api/datasets/{dataset_id}")
-    def get_dataset(request: Request, dataset_id: str) -> dict[str, Any]:
-        store: DatasetStore = request.app.state.datasets
-        return _public_dataset(store.get(dataset_id))
-
-    # --- Runs ----------------------------------------------------------------
-
-    @application.get("/api/runs")
-    def list_runs(request: Request) -> dict[str, Any]:
-        runs = _manager(request).list_runs(limit=40)
-        return {"runs": runs, "count": len(runs)}
-
-    @application.post("/api/runs", status_code=201)
-    def create_run(request: Request, payload: RunCreate) -> dict[str, Any]:
-        goal = payload.goal.strip()
-        if len(goal) < 3:
-            _fail(400, "invalid_objective", "Describe the prediction objective first.")
-        record = request.app.state.datasets.get(payload.dataset_id)
-        budget_s = _budget(payload.budget_s)
-        max_iterations = _iterations(payload.max_iterations)
-        run_id = _manager(request).start(
-            dataset_path=record["path"],
-            dataset_name=str(record.get("name") or "dataset.csv"),
-            goal=goal,
-            budget_s=budget_s,
-            max_iterations=max_iterations,
-            dataset_id=payload.dataset_id,
-        )
-        return _status(request, run_id)
-
-    @application.get("/api/runs/{run_id}")
-    def get_run(request: Request, run_id: str) -> dict[str, Any]:
-        return _status(request, run_id)
-
-    @application.get("/api/runs/{run_id}/progress")
-    def get_progress(request: Request, run_id: str) -> dict[str, Any]:
-        payload = _status(request, run_id)
-        return {
-            "run_id": payload["run"]["id"],
-            "status": payload["run"]["status"],
-            "iteration": payload["run"]["iteration"],
-            "max_iterations": payload["run"]["max_iterations"],
-            "progress": payload["progress"],
-            "error": payload["run"]["error"],
-        }
-
-    @application.get("/api/runs/{run_id}/activity")
-    def get_activity(request: Request, run_id: str) -> dict[str, Any]:
-        run, state = _run_state(request, run_id)
-        activity = build_activity(state)
-        return {
-            "run_id": run.get("id"),
-            "status": run.get("status"),
-            "progress": progress_of(state),
-            "activity": activity,
-            "count": len(activity),
-        }
-
-    @application.post("/api/runs/{run_id}/clarify")
-    def clarify(request: Request, run_id: str, payload: ClarifyRequest) -> dict[str, Any]:
-        answer = payload.answer.strip()
-        if not answer:
-            _fail(400, "invalid_answer", "Type the column name to continue.")
-        _manager(request).clarify(_valid_run_id(run_id), answer)
-        return _status(request, run_id)
-
-    @application.post("/api/runs/{run_id}/cancel")
-    def cancel(request: Request, run_id: str) -> dict[str, Any]:
-        _manager(request).cancel(_valid_run_id(run_id))
-        return _status(request, run_id)
-
-    @application.post("/api/runs/{run_id}/retry", status_code=201)
-    def retry(request: Request, run_id: str) -> dict[str, Any]:
-        new_id = _manager(request).retry(_valid_run_id(run_id))
-        return _status(request, new_id)
-
-    @application.get("/api/runs/{run_id}/report")
-    def get_report(request: Request, run_id: str) -> dict[str, Any]:
-        run, state = _run_state(request, run_id)
-        report = state.get("final_report")
-        if not report:
-            _fail(
-                409,
-                "report_not_ready",
-                "This run has not produced a final report yet.",
-                details={"status": run.get("status")},
-            )
-        return {
-            "run_id": run.get("id"),
-            "report": report,
-            "meta": {
-                "created_at": run.get("created_at"),
-                "finished_at": run.get("finished_at"),
-                "duration_s": duration_seconds(
-                    run.get("created_at"), run.get("finished_at")
-                ),
-            },
-        }
-
-    @application.get("/api/runs/{run_id}/model")
-    def download_model(request: Request, run_id: str) -> FileResponse:
-        _run, state = _run_state(request, run_id)
-        report = state.get("final_report") or {}
-        path = state.get("model_path") or report.get("model_path")
-        if not path or not str(path).endswith(".joblib") or not Path(str(path)).is_file():
-            _fail(
-                404,
-                "model_not_available",
-                "The fitted model is not available for this run yet.",
-            )
-        return FileResponse(
-            str(path),
-            media_type="application/octet-stream",
-            filename=f"{_valid_run_id(run_id)}.joblib",
-            headers={"cache-control": "no-store"},
-        )
-
-    return application
+    `Cache-Control: no-store` only governs responses a browser actually fetches.
+    A copy cached before that header existed stays fresh on its `Last-Modified`
+    heuristic for days and is simply never re-requested, so an old module keeps
+    running against a new page. A URL that changes with the files cannot be
+    answered from that cache at all.
+    """
+    stamp = hashlib.sha256()
+    for path in sorted(_STATIC_DIR.rglob("*")):
+        if path.is_file():
+            info = path.stat()
+            stamp.update(f"{path.relative_to(_STATIC_DIR)}:{info.st_mtime_ns}:{info.st_size}".encode())
+    return stamp.hexdigest()[:12]
 
 
-# --- Route helpers -----------------------------------------------------------------
+@app.get("/assets/{version}/{asset_path:path}")
+def versioned_asset(version: str, asset_path: str) -> Response:
+    """Serve a static file under a fingerprinted path.
+
+    The version segment exists only to make the URL change; the file is the one
+    `/static` serves. Relative module imports resolve against this prefix too,
+    so one versioned entry point pulls the whole module graph in fresh rather
+    than leaving `api.js` and its siblings on their cached copies.
+    """
+    target = (_STATIC_DIR / asset_path).resolve()
+    if not target.is_file() or _STATIC_DIR.resolve() not in target.parents:
+        raise HTTPException(404, "Not found")
+    return FileResponse(target, headers={"Cache-Control": "no-store"})
 
 
-def _public_dataset(record: dict[str, Any]) -> dict[str, Any]:
-    """The client-facing dataset record; the stored path stays server-side."""
-    return {key: value for key, value in record.items() if key != "path"}
+# Active runs only. A finished run is evicted here (its DataFrame is large) and
+# served from the experiment store from then on.
+RUNS: dict[str, RunState] = {}
+_RUNS_LOCK = threading.Lock()
 
 
-def _manager(request: Request) -> RunManager:
-    return request.app.state.manager
+def _run_in_background(run_id: str) -> None:
+    state = RUNS[run_id]
+    run_to_completion(state)
+    if state.status in history.FINISHED_STATUSES:
+        with history.experiment_store() as repo:
+            repo.save_activity(run_id, state.activity_log)
+    with _RUNS_LOCK:
+        if state.status in history.FINISHED_STATUSES:
+            RUNS.pop(run_id, None)
+        else:
+            RUNS[run_id] = state  # paused for clarification: keep it so the answer can resume it
 
 
-def _status(request: Request, run_id: str) -> dict[str, Any]:
-    run, state = _run_state(request, run_id)
-    meta = _manager(request).meta(str(run.get("id"))) or {}
-    return status_payload(
-        state,
-        created_at=run.get("created_at"),
-        finished_at=run.get("finished_at"),
-        record_status=meta.get("status"),
-        record_error=meta.get("error"),
-    )
+def _live_state(run_id: str) -> RunState | None:
+    with _RUNS_LOCK:
+        return RUNS.get(run_id)
 
 
-def _run_state(request: Request, run_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    key = _valid_run_id(run_id)
-    manager = _manager(request)
-    state = manager.state(key)
-    if state is None:
-        _fail(404, "run_not_found", f"No run is stored under '{key}'.")
-    meta = manager.meta(key) or {}
-    return (
-        {
-            "id": key,
-            "created_at": meta.get("created_at"),
-            "finished_at": meta.get("finished_at"),
-            "status": state.get("status"),
-        },
-        state,
-    )
+def _start(state: RunState) -> dict:
+    """Track the run and advance it on a background thread."""
+    with _RUNS_LOCK:
+        RUNS[state.run_id] = state
+    threading.Thread(target=_run_in_background, args=(state.run_id,), daemon=True).start()
+    return _serialize(state)
 
 
-def _valid_run_id(run_id: str) -> str:
-    key = str(run_id or "")
-    if not RUN_ID_PATTERN.match(key):
-        _fail(400, "invalid_run_id", "That run id is not valid.")
-    return key
+def _owned_run(run_id: str, user: User, accounts: AccountStore) -> OwnedRun:
+    """The run, if this user owns it. Other users' runs get the same 404 as
+    unknown ones, so the API does not reveal which run IDs exist."""
+    owned = accounts.owned_run(run_id, user.id)
+    if owned is None:
+        raise HTTPException(404, "Run not found.")
+    return owned
 
 
-def _budget(value: float | None) -> float:
-    budget = float(value if value is not None else config.RUN_BUDGET_S)
-    if not (config.RUN_BUDGET_MIN_S <= budget <= config.RUN_BUDGET_MAX_S):
-        _fail(
-            400,
-            "invalid_budget",
-            (
-                "The time limit must be between "
-                f"{int(config.RUN_BUDGET_MIN_S // 60)} and "
-                f"{int(config.RUN_BUDGET_MAX_S // 60)} minutes."
-            ),
-        )
-    return budget
+def _serialize(state: RunState) -> dict:
+    return {
+        "run_id": state.run_id,
+        "dataset_name": state.dataset_name,
+        "status": state.status,
+        "current_task": state.current_task,
+        "activity_log": state.activity_log,
+        "clarification_question": state.clarification_question,
+        "iteration": state.iteration,
+        "max_iterations": state.max_iterations,
+        "iteration_logs": [
+            {
+                "iteration": log.iteration,
+                "plan_summary": log.plan_summary,
+                "composite_score": round(log.composite_score, 4),
+                "weakest_block": log.weakest_block,
+                "decision": log.decision,
+                "decision_rationale": log.decision_rationale,
+                "fallbacks": log.fallbacks,
+                "verification_warnings": log.verification_warnings,
+                "signature": log.signature,
+                "plan_source": log.plan_source,
+                "primary_metric": log.primary_metric,
+                "cv_mean": round(log.cv_mean, 4),
+                "cv_std": round(log.cv_std, 4),
+                "latency_ms_per_1k": round(log.latency_ms_per_1k, 3),
+                "decision_forced": log.decision_forced,
+                "candidates": log.candidates,
+            }
+            for log in state.iteration_logs
+        ],
+        "final_report": state.final_report,
+        "error": state.error,
+    }
 
 
-def _iterations(value: int | None) -> int:
-    iterations = int(value if value is not None else config.MAX_ITERATIONS)
-    if not (config.MAX_ITERATIONS_MIN <= iterations <= config.MAX_ITERATIONS_MAX):
-        _fail(
-            400,
-            "invalid_iterations",
-            (
-                "The iteration cap must be between "
-                f"{config.MAX_ITERATIONS_MIN} and {config.MAX_ITERATIONS_MAX}."
-            ),
-        )
-    return iterations
+@app.get("/", response_class=HTMLResponse)
+def index() -> HTMLResponse:
+    page = (_STATIC_DIR / "index.html").read_text()
+    # The page and its assets ship as one unit: point it at this build's
+    # fingerprinted URLs so a browser cannot pair it with an older module.
+    page = page.replace('"/static/', f'"/assets/{_asset_version()}/')
+    return HTMLResponse(page, headers={"Cache-Control": "no-store"})
 
 
-def _fail(
-    status: int, code: str, message: str, *, details: dict[str, Any] | None = None
-) -> NoReturn:
-    payload: dict[str, Any] = {"code": code, "message": message}
-    if details:
-        payload["details"] = details
-    raise HTTPException(status_code=status, detail=payload)
-
-
-def _error(status: int, code: str, message: str) -> JSONResponse:
+@app.get("/api/config")
+def runtime_config() -> JSONResponse:
+    """Settings the page shows before a run exists (LLM source, split, budgets)."""
+    key = config.NVIDIA_CONFIG.api_key if config.LLM_SOURCE == "nvidia" else config.LLM_CONFIG.api_key
     return JSONResponse(
-        status_code=status, content={"error": {"code": code, "message": message}}
+        {
+            "llm_source": config.LLM_SOURCE,
+            "llm_model": config.active_llm_model(),
+            "llm_key_configured": bool(key),
+            "max_iterations": config.MAX_ITERATIONS,
+            "max_iterations_min": config.MAX_ITERATIONS_MIN,
+            "max_iterations_max": config.MAX_ITERATIONS_MAX,
+            "run_budget_s": config.RUN_BUDGET_S,
+            "run_budget_min_s": config.RUN_BUDGET_MIN_S,
+            "run_budget_max_s": config.RUN_BUDGET_MAX_S,
+            "seed": config.SEED,
+            "holdout_fraction": config.HOLDOUT_FRACTION,
+            "cv_folds": config.CV_FOLDS,
+        }
     )
 
 
-app = create_app()
+@app.get("/logo.svg")
+def logo(theme: str = None) -> Response:
+    content = _LOGO_PATH.read_text()
+    if theme == "dark":
+        content = content.replace("#121726", "#FFFFFF")
+    elif theme == "light":
+        # Force light mode by replacing the dark mode white color with navy blue
+        # so the media query doesn't override it if the OS is in dark mode
+        content = content.replace("fill: #FFFFFF", "fill: #121726")
+    return Response(content, media_type="image/svg+xml")
+
+
+@app.get("/favicon.svg")
+def favicon() -> Response:
+    return Response(_FAVICON_PATH.read_text(), media_type="image/svg+xml")
+
+
+@app.get("/api/runs")
+def list_runs(user: User = Depends(current_user), accounts: AccountStore = Depends(get_accounts)) -> JSONResponse:
+    """This user's runs, newest first. Only their own runs are ever listed."""
+    rows = []
+    with history.experiment_store() as repo:
+        for owned in accounts.runs_for_user(user.id):
+            state = _live_state(owned.run_id)
+            live_status = state.status if state else None
+            record = repo.get_run(owned.run_id) if live_status is None else None
+            rows.append(history.summarize(owned, live_status, record))
+    return JSONResponse(rows)
+
+
+@app.post("/api/runs")
+async def create_run_endpoint(
+    file: UploadFile,
+    goal: str = Form(...),
+    budget_min: float = Form(config.RUN_BUDGET_MIN_S / 60),
+    max_iterations: int = Form(config.MAX_ITERATIONS),
+    user: User = Depends(current_user),
+    accounts: AccountStore = Depends(get_accounts),
+) -> JSONResponse:
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(400, "Please upload a .csv file.")
+    if not goal.strip():
+        raise HTTPException(400, "Please describe what you want to predict.")
+    budget_s = budget_min * 60
+    if not config.RUN_BUDGET_MIN_S <= budget_s <= config.RUN_BUDGET_MAX_S:
+        raise HTTPException(
+            400,
+            f"Time limit must be between {config.RUN_BUDGET_MIN_S / 60:g} and "
+            f"{config.RUN_BUDGET_MAX_S / 60:g} minutes.",
+        )
+    if not config.MAX_ITERATIONS_MIN <= max_iterations <= config.MAX_ITERATIONS_MAX:
+        raise HTTPException(
+            400,
+            f"Iterations must be between {config.MAX_ITERATIONS_MIN} and {config.MAX_ITERATIONS_MAX}.",
+        )
+
+    dataset_path = config.DATA_DIR / f"{uuid.uuid4()}_{file.filename}"
+    with dataset_path.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+
+    try:
+        state = create_run(dataset_path, file.filename, goal)
+    except (DatasetLoadError, Exception) as exc:  # DatasetLoadError carries an actionable message
+        dataset_path.unlink(missing_ok=True)
+        raise HTTPException(400, f"Could not read dataset: {exc}") from exc
+    state.budget_s = budget_s
+    state.max_iterations = max_iterations
+
+    # Ownership is recorded before the run starts, so a run interrupted by a restart
+    # still shows up in its owner's list.
+    accounts.record_run(state.run_id, user.id, file.filename, goal, str(dataset_path))
+    return JSONResponse(_start(state))
+
+
+@app.get("/api/runs/{run_id}")
+def get_run(
+    run_id: str, user: User = Depends(current_user), accounts: AccountStore = Depends(get_accounts)
+) -> JSONResponse:
+    owned = _owned_run(run_id, user, accounts)
+    state = _live_state(run_id)
+    if state is not None:
+        return JSONResponse(_serialize(state))
+    with history.experiment_store() as repo:
+        record = repo.get_run(run_id)
+    if record is None:
+        return JSONResponse(history.interrupted_view(owned))
+    return JSONResponse(history.serialize_record(record))
+
+
+@app.post("/api/runs/{run_id}/clarify")
+def clarify_run(
+    run_id: str,
+    answer: str = Form(...),
+    user: User = Depends(current_user),
+    accounts: AccountStore = Depends(get_accounts),
+) -> JSONResponse:
+    _owned_run(run_id, user, accounts)
+    state = _live_state(run_id)
+    if state is None:
+        raise HTTPException(404, "Run not found.")
+    if state.status != "awaiting_clarification":
+        raise HTTPException(400, f"Run is not awaiting clarification (status: {state.status}).")
+
+    try:
+        apply_clarification(state, answer)
+    except InvalidClarification as exc:
+        # The run stays awaiting clarification; the user can answer again.
+        raise HTTPException(400, str(exc)) from exc
+    return JSONResponse(_start(state))
+
+
+@app.post("/api/runs/{run_id}/retry")
+def retry_run(
+    run_id: str, user: User = Depends(current_user), accounts: AccountStore = Depends(get_accounts)
+) -> JSONResponse:
+    """Start a fresh run from the same upload and goal, after a failure. The
+    original run is left as it is; the retry is a new run with its own ID."""
+    owned = _owned_run(run_id, user, accounts)
+    state = _live_state(run_id)
+    if state is not None and state.status == "running":
+        raise HTTPException(400, "This run is still in progress.")
+
+    dataset_path = Path(owned.dataset_path) if owned.dataset_path else None
+    if dataset_path is None or not dataset_path.exists():
+        raise HTTPException(400, "The uploaded dataset is no longer available. Please upload it again.")
+
+    try:
+        retried = create_run(dataset_path, owned.dataset_name, owned.goal)
+    except Exception as exc:
+        raise HTTPException(400, f"Could not read dataset: {exc}") from exc
+
+    accounts.record_run(retried.run_id, user.id, owned.dataset_name, owned.goal, str(dataset_path))
+    return JSONResponse(_start(retried))
+
+
+@app.post("/api/runs/{run_id}/cancel")
+def cancel_run(
+    run_id: str, user: User = Depends(current_user), accounts: AccountStore = Depends(get_accounts)
+) -> JSONResponse:
+    """Stop after the current trial; the best attempt so far is still saved."""
+    _owned_run(run_id, user, accounts)
+    state = _live_state(run_id)
+    if state is None:
+        raise HTTPException(404, "Run not found.")
+    if state.status != "running":
+        raise HTTPException(400, f"Run is not running (status: {state.status}).")
+    state.cancel_event.set()
+    return JSONResponse(_serialize(state))
+
+
+@app.get("/api/runs/{run_id}/model")
+def download_model(
+    run_id: str, user: User = Depends(current_user), accounts: AccountStore = Depends(get_accounts)
+) -> FileResponse:
+    owned = _owned_run(run_id, user, accounts)
+    state = _live_state(run_id)
+    if state is not None:
+        model_path, dataset_name = state.model_path, state.dataset_name
+    else:
+        with history.experiment_store() as repo:
+            record = repo.get_run(run_id)
+        model_path, dataset_name = (record.model_path, record.dataset_name) if record else (None, owned.dataset_name)
+    if not model_path or not Path(model_path).exists():
+        raise HTTPException(404, "Model not available.")
+    return FileResponse(model_path, filename=f"{dataset_name}_model.joblib")

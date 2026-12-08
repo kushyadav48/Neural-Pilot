@@ -10,7 +10,7 @@ Produces two things from a pandas DataFrame:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, asdict
 from typing import Any
 
 import pandas as pd
@@ -120,10 +120,7 @@ def extract_meta_features(
         target = df[target_column].dropna()
         if 1 < target.nunique() <= 50:
             minority_class_ratio = float(target.value_counts(normalize=True).min())
-        numeric_target = pd.api.types.is_numeric_dtype(target) and not pd.api.types.is_bool_dtype(
-            target
-        )
-        if numeric_target and len(target) > 2:
+        if pd.api.types.is_numeric_dtype(target) and not pd.api.types.is_bool_dtype(target) and len(target) > 2:
             skew = target.astype(float).skew()
             target_skew = None if pd.isna(skew) else float(skew)
 

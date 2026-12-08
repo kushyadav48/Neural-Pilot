@@ -1,303 +1,292 @@
-"""The public orchestration interface: create, run, clarify, cancel.
+"""Run façade over the LangGraph orchestration graph (§6, Phase 3).
 
-`Orchestrator` owns one compiled graph (nodes bound to one `RunContext`) and
-exposes the three calls the application needs:
+The web app and tests talk to three functions:
 
-    create_run(dataset_path, goal, ...)   -> the run's initial state
-    run_to_completion(run_id)             -> state at the end or at a pause
-    apply_clarification(run_id, answer)   -> state after resuming
+    create_run(path, name, goal)   load the dataset, create a RunState
+    run_to_completion(state)       advance the graph until it finishes or
+                                   pauses for the clarifying question
+    apply_clarification(state, a)  validate the answer; the next
+                                   run_to_completion resumes the graph
 
-plus `cancel(run_id)`, `get_state(run_id)`, `iterations(run_id)` and
-`report(run_id)` for polling.
+The control flow itself lives in `graph/` (nodes + routing):
 
-A run is a LangGraph thread in ``runs/graph.sqlite3``; every state change is
-written after each node. That means a run interrupted by a crash, a restart or a
-clarification resumes from its last completed node, in any process that opens
-the same database: `Orchestrator(context=RunContext(...)).run_to_completion(id)`
-picks it up, and `apply_clarification` supplies the answer the pause was waiting
-for. Nothing about the workflow is kept only in memory (except the cancellation
-event, which the checkpointed `cancelled` flag backs up).
+    understand -> [clarify] -> prepare -> retrieve_knowledge
+      -> start_iteration -> plan -> resolve_plan -> execute -> reflect -> decide
+      -> (refine/replan: start_iteration | accept/stop: finalize -> persist)
 
-The graph only ever executes a plan through `RunContext.executor`, which
-defaults to the deterministic execution engine (`engine.runner.run_plan`).
+`RunState` is a projection of graph state for the UI: it is refreshed
+after every node, plus live progress messages from inside long nodes.
+The graph state itself is checkpointed in SQLite (thread_id = run_id).
 """
 
 from __future__ import annotations
 
+import functools
 import logging
+import threading
+import time
 import uuid
-from collections.abc import Mapping
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Literal
 
+import pandas as pd
 from langgraph.types import Command
 
-from . import config
-from .errors import DatasetLoadError
-from .graph import nodes, routing
-from .graph.build import NODE_NAMES, build_graph
-from .graph.context import RunContext
-from .graph.state import NPState, plan_reset
-from .schemas import IterationLog
-
-__all__ = [
-    "Orchestrator",
-    "apply_clarification",
-    "cancel",
-    "create_run",
-    "get_orchestrator",
-    "run_to_completion",
-]
+from . import config, observability, provenance, reporting
+from .agents.requirement_agent import apply_clarification_answer
+from .engine import load_dataset
+from .engine.tracking import make_tracker
+from .graph import RunContext, compiled_graph, resources
+from .graph.routing import recursion_limit
+from .knowledge.store import open_index
+from .llm_client import LLMClient
+from .meta_features import extract_meta_features
+from .repository import ExperimentRepository
+from .schemas import AttemptSummary, BestAttempt, DecisionOutput, IterationLog, RequirementSpec
 
 logger = logging.getLogger(__name__)
 
-
-class Orchestrator:
-    """The façade over one compiled orchestration graph."""
-
-    def __init__(
-        self,
-        *,
-        context: RunContext | None = None,
-        graph: Any | None = None,
-        checkpointer_path: str | Path | None = None,
-    ) -> None:
-        self.context = context or RunContext()
-        self.checkpointer_path = (
-            Path(checkpointer_path)
-            if checkpointer_path is not None
-            else Path(config.GRAPH_DB_PATH)
-        )
-        self._graph = graph or build_graph(self.context, path=self.checkpointer_path)
-
-    # --- Creation -------------------------------------------------------------
-
-    def create_run(
-        self,
-        dataset_path: str | Path,
-        goal: str = "",
-        *,
-        name: str | None = None,
-        run_id: str | None = None,
-        seed: int | None = None,
-        budget_s: float | None = None,
-        max_iterations: int | None = None,
-    ) -> dict[str, Any]:
-        """Validate the inputs and write the run's first checkpoint.
-
-        Nothing is measured here: the first node parses the dataset and the
-        Requirement Agent runs only when `run_to_completion` starts the graph, so
-        creating a run is cheap and can be done before a background worker.
-        """
-        path = Path(dataset_path).expanduser()
-        if not path.is_file():
-            raise DatasetLoadError(
-                "the uploaded dataset could not be found", details={"path": str(path)}
-            )
-        resolved_id = str(run_id or _new_run_id())
-        if self._snapshot(resolved_id) is not None:
-            raise ValueError(f"run '{resolved_id}' already exists")
-
-        initial: NPState = {
-            "run_id": resolved_id,
-            "dataset_path": str(path.resolve()),
-            "dataset_name": name or path.name,
-            "user_goal": str(goal or "").strip(),
-            "seed": int(seed if seed is not None else config.SEED),
-            "budget_s": float(budget_s if budget_s is not None else config.RUN_BUDGET_S),
-            "max_iterations": max(1, int(
-                max_iterations if max_iterations is not None else config.MAX_ITERATIONS
-            )),
-            "status": "running",
-            "iteration": 0,
-            "clarification_rounds": 0,
-            "clarification_resolved": None,
-            "cancelled": False,
-            "candidates": None,
-            # A stable shape for the web layer: a run always carries these keys.
-            "requirement": None,
-            "best": None,
-            "decision": None,
-            "previous_plan": None,
-            "last_reflection": None,
-            "replan_requested": False,
-            "mlflow_run_id": None,
-            "model_path": None,
-            "final_report": None,
-            "error": None,
-            "failed_node": None,
-            "data_notes": [],
-            "similar_experiments": [],
-            "knowledge_passages": [],
-            "attempts": [],
-            "score_history": [],
-            "weakest_block_history": [],
-            "iteration_logs": [],
-            "unsupported_recommendations": [],
-            "seen_signatures": [],
-            "verification_failures": [],
-            "execution_errors": [],
-            "tracking_failures": [],
-            "agent_decisions": [],
-            **plan_reset(),
-        }
-        self._graph.update_state(self._config(resolved_id, initial), initial)
-        logger.info("created run %s for %s", resolved_id, initial["dataset_name"])
-        return dict(initial)
-
-    # --- Execution ------------------------------------------------------------
-
-    def run_to_completion(self, run_id: str) -> dict[str, Any]:
-        """Run until the graph ends or pauses for a clarification.
-
-        Calling it on a paused run returns the pause without consuming it; call
-        `apply_clarification` to answer. Calling it on a finished run returns
-        the final state, so a poller can call it repeatedly.
-        """
-        snapshot = self._require(run_id)
-        if snapshot.values.get("status") == "awaiting_clarification":
-            return self._values(snapshot.values)
-        if snapshot.next:
-            logger.info("resuming run %s from its last checkpoint", run_id)
-            return self._invoke(None, run_id, snapshot.values)
-        return self._values(snapshot.values)
-
-    def apply_clarification(self, run_id: str, answer: str) -> dict[str, Any]:
-        """Resume a paused run with the user's answer to its one question."""
-        snapshot = self._require(run_id)
-        if snapshot.values.get("status") != "awaiting_clarification":
-            raise ValueError(f"run '{run_id}' is not waiting for clarification")
-        self.context.clear_cancelled(run_id)
-        logger.info("run %s resumed with a clarification", run_id)
-        return self._invoke(Command(resume=str(answer)), run_id, snapshot.values)
-
-    def cancel(self, run_id: str) -> dict[str, Any]:
-        """Cancel a run: immediate for the next check, durable across a restart.
-
-        A run paused on a clarification is resumed with the cancellation
-        sentinel, so the clarification is not left pending forever. A run that
-        is mid-iteration stops at the next guardrail and finalizes the best
-        attempt it already completed.
-        """
-        self.context.mark_cancelled(run_id)
-        snapshot = self._require(run_id)
-        if snapshot.values.get("status") == "awaiting_clarification":
-            return self._invoke(Command(resume=nodes.CLARIFY_CANCEL), run_id, snapshot.values)
-        if (
-            not snapshot.next
-            and snapshot.values.get("status") in ("finalized", "failed")
-        ):
-            return self._values({**snapshot.values, "cancelled": True})
-        try:
-            self._graph.update_state(
-                self._config(run_id, snapshot.values), {"cancelled": True}
-            )
-        except Exception as exc:  # noqa: BLE001 - the in-memory event still applies
-            logger.warning("could not persist the cancellation of %s: %s", run_id, exc)
-        return self._values(
-            {**self._require(run_id).values, "cancelled": True, "stop_requested": "cancelled"}
-        )
-
-    # --- Inspection -----------------------------------------------------------
-
-    def get_state(self, run_id: str) -> dict[str, Any]:
-        return self._values(self._require(run_id).values)
-
-    def status(self, run_id: str) -> str:
-        return str(self._require(run_id).values.get("status") or "unknown")
-
-    def iterations(self, run_id: str) -> list[IterationLog]:
-        return list(self._require(run_id).values.get("iteration_logs") or [])
-
-    def report(self, run_id: str) -> dict[str, Any] | None:
-        return self._require(run_id).values.get("final_report")
-
-    def best_attempt(self, run_id: str) -> Any:
-        return self._require(run_id).values.get("best")
-
-    @property
-    def node_names(self) -> tuple[str, ...]:
-        return NODE_NAMES
-
-    def close(self) -> None:
-        """Close the checkpointer's SQLite connection."""
-        connection = getattr(self._graph.checkpointer, "conn", None)
-        if connection is not None:
-            connection.close()
-
-    # --- Internals ------------------------------------------------------------
-
-    def _snapshot(self, run_id: str) -> Any:
-        try:
-            snapshot = self._graph.get_state(self._config(run_id))
-        except Exception:  # noqa: BLE001 - a missing thread is "no run"
-            return None
-        if snapshot is None or snapshot.created_at is None:
-            return None
-        return snapshot
-
-    def _require(self, run_id: str) -> Any:
-        snapshot = self._snapshot(run_id)
-        if snapshot is None:
-            raise ValueError(f"run '{run_id}' does not exist; call create_run first")
-        return snapshot
-
-    def _config(
-        self, run_id: str, values: Mapping[str, Any] | None = None
-    ) -> dict[str, Any]:
-        provided = (values or {}).get("max_iterations")
-        iterations = max(int(provided or config.MAX_ITERATIONS), config.MAX_ITERATIONS)
-        return {
-            "configurable": {"thread_id": str(run_id)},
-            "recursion_limit": routing.recursion_limit(iterations),
-        }
-
-    def _invoke(
-        self, payload: Any, run_id: str, values: Mapping[str, Any] | None = None
-    ) -> dict[str, Any]:
-        result = self._graph.invoke(payload, self._config(run_id, values))
-        return self._values(result)
-
-    @staticmethod
-    def _values(values: dict[str, Any] | None) -> dict[str, Any]:
-        return {
-            key: value
-            for key, value in dict(values or {}).items()
-            if not str(key).startswith("__")
-        }
+RunStatus = Literal["running", "awaiting_clarification", "finalized", "failed"]
 
 
-# --- Module-level convenience interface ------------------------------------------
+@dataclass
+class RunState:
+    """What the UI shows about one run. Read-only for callers, except for
+    `cancel_event` and `budget_s`/`max_iterations` before the run starts."""
 
-_DEFAULT: Orchestrator | None = None
+    run_id: str
+    dataset_path: Path
+    dataset_name: str
+    user_goal: str
+    df: pd.DataFrame
+    status: RunStatus = "running"
+    current_task: str = "Starting run"
+    activity_log: list[dict] = field(default_factory=list)  # see web/static/js/renderers.js
+    started_at: float = field(default_factory=time.monotonic)
+    clarification_question: str | None = None
+    requirement: RequirementSpec | None = None
+    iteration: int = 0
+    iteration_logs: list[IterationLog] = field(default_factory=list)
+    attempts: list[AttemptSummary] = field(default_factory=list)
+    best: BestAttempt | None = None
+    dataset_fingerprint: str | None = None
+    load_report: dict = field(default_factory=dict)
+    budget_s: float = config.RUN_BUDGET_S
+    max_iterations: int = config.MAX_ITERATIONS
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    holdout_evaluations: int = 0
+    model_path: str | None = None
+    final_metrics: dict | None = None
+    final_decision: DecisionOutput | None = None
+    final_report: dict | None = None
+    error: str | None = None
+    pending_answer: str | None = None  # validated clarification, sent on resume
 
 
-def get_orchestrator() -> Orchestrator:
-    """The process-wide orchestrator (created on first use)."""
-    global _DEFAULT
-    if _DEFAULT is None:
-        _DEFAULT = Orchestrator()
-    return _DEFAULT
+def create_run(dataset_path: Path, dataset_name: str, user_goal: str) -> RunState:
+    """Load the dataset (raises engine.DatasetLoadError with an actionable
+    message on unreadable files) and create a run."""
+    loaded = load_dataset(dataset_path)
+    resources.remember_dataframe(loaded.fingerprint, loaded.df)
+    return RunState(
+        run_id=str(uuid.uuid4()),
+        dataset_path=dataset_path,
+        dataset_name=dataset_name,
+        user_goal=user_goal,
+        df=loaded.df,
+        dataset_fingerprint=loaded.fingerprint,
+        load_report=loaded.report,
+    )
 
 
-def create_run(
-    dataset_path: str | Path, goal: str = "", **options: Any
-) -> dict[str, Any]:
-    return get_orchestrator().create_run(dataset_path, goal, **options)
+def apply_clarification(state: RunState, answer: str) -> RunState:
+    """Validate the user's answer now, so a bad answer gets an immediate
+    error. Raises InvalidClarification (state unchanged) if `answer` is not
+    a column. The graph receives the matched column name on resume."""
+    if state.requirement is None:
+        raise ValueError("Cannot apply clarification before requirement understanding has run")
+    state.requirement = apply_clarification_answer(state.requirement, answer, state.df)
+    state.pending_answer = state.requirement.target_column
+    state.status = "running"
+    state.current_task = "Resuming after target column clarification"
+    state.clarification_question = None
+    return state
 
 
-def run_to_completion(run_id: str) -> dict[str, Any]:
-    return get_orchestrator().run_to_completion(run_id)
+def run_to_completion(
+    state: RunState, repo: ExperimentRepository | None = None, *, llm: LLMClient | None = None
+) -> RunState:
+    """Advance the run until it finalizes, fails, or needs the one allowed
+    clarifying question (§7). Call again after apply_clarification() to
+    resume; calling it on a finished run only refreshes the projection."""
+    owns_repo = repo is None
+    repo = repo or ExperimentRepository()
+    graph = compiled_graph()
+    graph_config = _graph_config(state)
+    context = RunContext(
+        repo=repo,
+        cancel_event=state.cancel_event,
+        on_progress=functools.partial(_on_progress, state),
+        llm=llm,
+        run_id=state.run_id,
+        tracker=make_tracker(_mlflow_parent(graph, graph_config)),
+        knowledge=open_index(),
+    )
+    try:
+        should_run, graph_input = _next_input(graph, graph_config, state)
+        if should_run:
+            with observability.run_tracing():
+                # durability="sync": a node's result is on disk before the next
+                # node starts, so a crash never loses a finished attempt.
+                for values in graph.stream(
+                    graph_input, graph_config, context=context, stream_mode="values", durability="sync"
+                ):
+                    _project(values, state)
+        _sync_pause(graph, graph_config, state)
+    except Exception as exc:  # the graph could not route to `fail` itself
+        _fail_outside_graph(state, exc, repo, graph, graph_config)
+    finally:
+        if owns_repo:
+            repo.close()
+    return state
 
 
-def apply_clarification(run_id: str, answer: str) -> dict[str, Any]:
-    return get_orchestrator().apply_clarification(run_id, answer)
+# --- graph plumbing ----------------------------------------------------------
 
 
-def cancel(run_id: str) -> dict[str, Any]:
-    return get_orchestrator().cancel(run_id)
+def _mlflow_parent(graph, graph_config: dict) -> str | None:
+    """The MLflow parent run of an earlier invocation of this run, if any,
+    so a resumed run keeps logging into the same parent."""
+    values = graph.get_state(graph_config).values
+    return values.get("mlflow_run_id") if values else None
 
 
-def _new_run_id() -> str:
-    return f"np-{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
+def _graph_config(state: RunState) -> dict:
+    return {
+        "configurable": {"thread_id": state.run_id},
+        "recursion_limit": recursion_limit(state.max_iterations),
+        "run_name": "neuralpilot_run",
+        "tags": ["neuralpilot"],
+        "metadata": {
+            "run_id": state.run_id,
+            "dataset_fingerprint": state.dataset_fingerprint,
+            "code_version": provenance.code_version(),
+            "llm_backend": config.LLM_BACKEND,
+            "llm_source": config.LLM_SOURCE,
+            "llm_model": config.active_llm_model(),
+        },
+    }
+
+
+def _initial_input(state: RunState) -> dict:
+    return {
+        "run_id": state.run_id,
+        "dataset_path": str(state.dataset_path),
+        "dataset_name": state.dataset_name,
+        "dataset_fingerprint": state.dataset_fingerprint,
+        "load_report": state.load_report,
+        "user_goal": state.user_goal,
+        "seed": config.SEED,
+        "budget_s": state.budget_s,
+        "max_iterations": state.max_iterations,
+        "status": "running",
+        "iteration": 0,
+        "clarification_rounds": 0,
+        "holdout_evaluations": 0,
+    }
+
+
+def _next_input(graph, graph_config: dict, state: RunState) -> tuple[bool, object]:
+    """(should_run, input) for this call:
+    - new run: the initial state;
+    - paused with an answer waiting: Command(resume=answer);
+    - stopped mid-way (crash, restart): None, i.e. continue from the last checkpoint;
+    - finished, or paused with no answer yet: nothing to run."""
+    snapshot = graph.get_state(graph_config)
+    if not snapshot.values:
+        return True, _initial_input(state)
+    _project(snapshot.values, state)
+    if snapshot.interrupts:
+        if state.pending_answer is None:
+            return False, None
+        answer, state.pending_answer = state.pending_answer, None
+        state.status = "running"
+        return True, Command(resume=answer)
+    return bool(snapshot.next), None
+
+
+def _sync_pause(graph, graph_config: dict, state: RunState) -> None:
+    """If the graph is paused at the clarifying question, show it."""
+    snapshot = graph.get_state(graph_config)
+    if not snapshot.interrupts:
+        return
+    payload = snapshot.interrupts[0].value
+    state.status = "awaiting_clarification"
+    state.clarification_question = payload.get("question") if isinstance(payload, dict) else str(payload)
+    state.current_task = "Waiting for target column clarification"
+
+
+def _project(values: dict, state: RunState) -> None:
+    """Copy the UI-relevant parts of graph state onto the RunState."""
+    # A paused run is "awaiting" because the graph has an interrupt (_sync_pause), not
+    # because of a streamed value: a resumed graph still streams the old checkpoint value
+    # before it moves on, and copying that made the page think the run was waiting again.
+    status = values.get("status", state.status)
+    if status != "awaiting_clarification":
+        state.status = status
+    state.requirement = values.get("requirement") or state.requirement
+    state.clarification_question = values.get("clarification_question")
+    state.iteration = values.get("iteration", 0)
+    state.iteration_logs = list(values.get("iteration_logs") or [])
+    state.attempts = list(values.get("attempts") or [])
+    state.best = values.get("best")
+    state.final_decision = values.get("decision")
+    state.holdout_evaluations = values.get("holdout_evaluations", 0)
+    state.model_path = values.get("model_path")
+    state.final_metrics = values.get("final_metrics")
+    state.final_report = values.get("final_report")
+    state.error = values.get("error")
+    if state.status == "failed":
+        state.current_task = "Run failed"
+
+
+def _on_progress(
+    state: RunState,
+    task: str,
+    tag: str,
+    progress: tuple[int, int] | None = None,
+    device: str | None = None,
+) -> None:
+    state.current_task = f"{task} ({progress[0]}/{progress[1]})" if progress else task
+    elapsed = time.monotonic() - state.started_at
+    entry: dict = {"time": f"{elapsed // 60:02.0f}:{elapsed % 60:04.1f}", "tag": tag, "message": task}
+    if device:
+        entry["device"] = device
+    if progress:
+        entry["progress"] = {"done": progress[0], "total": progress[1]}
+    # Work that advances in place (tuning trials) keeps one entry that is
+    # rewritten, so twenty trials are one line with a bar rather than twenty.
+    last = state.activity_log[-1] if state.activity_log else None
+    if progress and last and last.get("progress") and last["message"] == task and last["tag"] == tag:
+        entry["time"] = last["time"]  # the line was first shown then; it has not restarted
+        state.activity_log[-1] = entry
+    else:
+        state.activity_log.append(entry)
+
+
+def _fail_outside_graph(state: RunState, exc: Exception, repo: ExperimentRepository, graph, graph_config) -> None:
+    """Last resort for errors the graph could not route to its `fail` node
+    (e.g. the recursion limit). The run is still persisted as failed."""
+    logger.exception("run=%s failed outside the graph", state.run_id)
+    state.status = "failed"
+    state.current_task = "Run failed"
+    state.error = str(exc) or type(exc).__name__
+    try:
+        values = dict(graph.get_state(graph_config).values)
+        values.update(run_id=state.run_id, dataset_name=state.dataset_name, error=state.error)
+        target = state.requirement.target_column if state.requirement else None
+        meta = extract_meta_features(state.df, target if target in state.df.columns else None).to_dict()
+        repo.save_run(reporting.failed_record(values, meta))
+    except Exception:
+        logger.exception("run=%s could not persist failure record", state.run_id)

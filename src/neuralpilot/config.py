@@ -73,8 +73,6 @@ WEIGHT_CONFIDENCE_THRESHOLD = 0.7 #  What to prioritize
 CLASS_IMBALANCE_WARN_RATIO = 8.0
 FEATURE_TO_ROW_WARN_RATIO = 0.1  # n_features > n_rows / 10
 TARGET_MISSING_BLOCK_PCT = 70.0
-# Encoder fallback: at or below this cardinality an ordinal encoding is used.
-ENCODER_ORDINAL_MAX_CARDINALITY = 10
 
 # --- Multi-objective validation (§4.4) ---
 # These are configured scores (domain/design assumption), not values calculated from the dataset.
@@ -124,35 +122,6 @@ MAX_ROWS = _env_int("NEURALPILOT_MAX_ROWS", 2_000_000)
 MAX_COLS = _env_int("NEURALPILOT_MAX_COLS", 500)
 NUMERIC_COERCION_MIN_SHARE = 0.95  # share of non-null values that must parse as numbers
 
-# --- CSV ingestion and profiling (Phase 2) ---
-# Tried in order; UTF-8 comes first and Latin-1 is the never-failing last resort.
-CSV_ENCODINGS = ("utf-8", "cp1252", "latin-1")
-CSV_DELIMITERS = (",", ";", "\t", "|")
-CSV_SNIFF_BYTES = 65_536
-# Row widths are validated on this many rows; pandas reports what remains.
-CSV_MALFORMED_SCAN_ROWS = 5_000
-# Missing-value tokens in addition to pandas' own defaults.
-NA_TOKENS = ("", "?", "n.a.", "N.A.")
-MIN_DATASET_COLUMNS = 2
-# A string column with many mostly distinct values is free text, not a category.
-FREE_TEXT_MIN_UNIQUE = 50
-FREE_TEXT_MIN_UNIQUE_RATIO = 0.5
-# Categorical columns this wide are expensive to one-hot encode.
-HIGH_CARDINALITY_MIN_UNIQUE = 20
-# Deterministic head sample used to recognise string timestamps.
-DATETIME_SAMPLE_ROWS = 1_000
-DATETIME_PARSE_MIN_SHARE = 0.95
-# A raw feature this correlated with a numeric target is a copy, not a signal.
-LEAKAGE_CORRELATION_THRESHOLD = 0.999
-# Data-quality warning thresholds.
-MISSING_COLUMN_WARN_PCT = 20.0
-DUPLICATE_WARN_PCT = 1.0
-
-# --- Preliminary target detection (Phase 2) ---
-# Above this cardinality a numeric column reads as a regression target.
-TARGET_MAX_CLASSES = 50
-TARGET_CONFIDENCE_MARGIN = 0.15  # lead over the runner-up needed for confidence
-
 # --- Column profiling and leakage (audit G2) ---
 ID_UNIQUE_RATIO = 0.95
 LEAKAGE_ACTION = os.environ.get("NEURALPILOT_LEAKAGE_ACTION", "drop")  # "drop" or "warn"
@@ -180,11 +149,9 @@ POLYNOMIAL_MAX_DEGREE = 2
 RETRIEVAL_TOP_K = 3 # Top similar models (already trained)
 MIN_SIMILARITY = _env_float("NEURALPILOT_MIN_SIMILARITY", 0.5)
 
-# --- Orchestration graph (LangGraph, Phase 7) ---
+# --- Orchestration graph (LangGraph, Phase 3) ---
 GRAPH_DB_PATH = RUNS_DIR / "graph.sqlite3"  # checkpoints; thread_id = run_id
 MODELS_DIR = RUNS_DIR / "models"
-# The final report of every run, one JSON file per run id.
-REPORTS_DIR = RUNS_DIR / "reports"
 MAX_PLAN_ATTEMPTS = 3  # plan -> verify -> dedupe tries per iteration
 MAX_CLARIFICATION_ROUNDS = 2
 
@@ -244,17 +211,6 @@ _DEFAULT_STRUCTURED_METHOD = {"huggingface": "function_calling", "nvidia": "none
 if not LLM_STRUCTURED_METHOD:
     LLM_STRUCTURED_METHOD = _DEFAULT_STRUCTURED_METHOD.get(LLM_SOURCE, "none")
 
-# --- Optional LangSmith tracing (Phase 6) ---
-# LangChain reads LANGSMITH_TRACING / LANGSMITH_API_KEY itself. These two let
-# the transport name one run per agent call and attach ids only (never prompts
-# or data) as metadata, so a trace carries no dataset content.
-LANGSMITH_TRACING = os.environ.get("LANGSMITH_TRACING", "false").strip().lower() in (
-    "on",
-    "1",
-    "true",
-)
-LANGSMITH_PROJECT = os.environ.get("LANGSMITH_PROJECT", "neuralpilot-dev")
-
 
 # --- LLM client (Hugging Face Inference Providers, OpenAI-compatible) ---
 @dataclass
@@ -295,27 +251,3 @@ NVIDIA_CONFIG = NvidiaConfig()
 def active_llm_model() -> str:
     """Model name of the source selected by NEURALPILOT_LLM_SOURCE."""
     return NVIDIA_CONFIG.model if LLM_SOURCE == "nvidia" else LLM_CONFIG.model
-
-
-# --- Execution engine (Phase 4) -------------------------------------------------
-# GPU acceleration is attempted only where the library and this computer already
-# support it; every fit has a CPU path, and a failed GPU fit is retried on CPU
-# and recorded as a fallback. "off" forces CPU everywhere.
-GPU_ENABLED = os.environ.get("NEURALPILOT_GPU", "on").strip().lower() in ("on", "1", "true")
-GPU_DEVICE_ID = os.environ.get("NEURALPILOT_GPU_DEVICE", "0")
-# -1 means "all cores" for scikit-learn, XGBoost and CatBoost.
-N_JOBS = _env_int("NEURALPILOT_N_JOBS", -1)
-# Missing-value imputation defaults; preprocessing builds one imputer per kind.
-NUMERIC_IMPUTE_STRATEGY = os.environ.get("NEURALPILOT_NUMERIC_IMPUTE", "median")
-CATEGORICAL_IMPUTE_STRATEGY = os.environ.get("NEURALPILOT_CATEGORICAL_IMPUTE", "most_frequent")
-# One-hot encoding is capped so a wide text-like category cannot explode memory.
-ONEHOT_MAX_CARDINALITY = _env_int("NEURALPILOT_ONEHOT_MAX_CARDINALITY", 50)
-# Execution diagnostics and explainability.
-SHAP_ENABLED = os.environ.get("NEURALPILOT_SHAP", "on").strip().lower() in ("on", "1", "true")
-SHAP_MAX_ROWS = _env_int("NEURALPILOT_SHAP_MAX_ROWS", 500)
-SHAP_BACKGROUND_ROWS = _env_int("NEURALPILOT_SHAP_BACKGROUND_ROWS", 100)
-SHAP_TOP_FEATURES = 10
-# Saved pipelines are compressed with joblib (0 disables compression).
-JOBLIB_COMPRESS = _env_int("NEURALPILOT_JOBLIB_COMPRESS", 3)
-# A CV fold needs at least this many rows in total to be meaningful.
-MIN_ROWS_FOR_SPLIT = 4

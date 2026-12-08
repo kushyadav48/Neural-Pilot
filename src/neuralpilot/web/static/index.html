@@ -1,549 +1,850 @@
 <!doctype html>
 <html lang="en" data-theme="dark">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="light dark" />
-    <meta name="description" content="Neural Pilot — four agents plan, a deterministic engine trains and reports." />
-    <title>Neural Pilot</title>
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&family=Hanken+Grotesk:wght@400..700&family=JetBrains+Mono:wght@400..600&display=swap"
-      rel="stylesheet"
-    />
-    <link rel="stylesheet" href="/assets/__ASSET_VERSION__/css/app.css" />
-  </head>
-  <body>
-    <svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true">
-      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
-      <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 20h16" /></symbol>
-      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6" /></symbol>
-      <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v12M7 11l5 5 5-5M4 20h16" /></symbol>
-      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4" /></symbol>
-      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a6.5 6.5 0 0 0 11 11Z" /></symbol>
-      <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16" /></symbol>
-      <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" /></symbol>
-      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 13l4 4 10-10" /></symbol>
-      <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 3 20h18L12 4Z" /><path d="M12 10v4M12 17h.01" /></symbol>
-      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" /><path d="M12 8v4l3 2" /></symbol>
-      <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7.5" ry="3" /><path d="M4.5 6v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3V6M4.5 12v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-6" /></symbol>
-      <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l1.9 4.8L19 9.6l-4.2 1.9L12 16.5l-1.9-5L6 9.6l4.2-1.8L12 3Z" /><path d="M18.5 16.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2Z" /></symbol>
-      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 13.7-5.6L20 8M20 4v4h-4M20 12a8 8 0 0 1-13.7 5.6L4 16M4 20v-4h4" /></symbol>
-      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" /></symbol>
-    </svg>
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Neural Pilot - Console</title>
+        <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+        <link
+            rel="stylesheet"
+            href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&family=Hanken+Grotesk:wght@400..700&family=JetBrains+Mono:wght@400;500&display=swap"
+        />
+        <link rel="stylesheet" href="/static/css/app.css" />
+    </head>
+    <body>
+        <!-- Icon sprite. Icons inherit colour from CSS, so they follow the theme. -->
+        <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+            <defs>
+                <symbol id="i-plus" viewBox="0 0 24 24">
+                    <path d="M12 5v14M5 12h14" />
+                </symbol>
+                <symbol id="i-upload" viewBox="0 0 24 24">
+                    <path d="M12 16V4M7 9l5-5 5 5M5 20h14" />
+                </symbol>
+                <symbol id="i-sun" viewBox="0 0 24 24">
+                    <circle cx="12" cy="12" r="4" />
+                    <path
+                        d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"
+                    />
+                </symbol>
+                <symbol id="i-moon" viewBox="0 0 24 24">
+                    <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
+                </symbol>
+                <symbol id="i-menu" viewBox="0 0 24 24">
+                    <path d="M4 7h16M4 12h16M4 17h16" />
+                </symbol>
+                <symbol id="i-download" viewBox="0 0 24 24">
+                    <path d="M12 4v12M7 11l5 5 5-5M5 20h14" />
+                </symbol>
+                <symbol id="i-text" viewBox="0 0 24 24">
+                    <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+                    <path d="M14 3v5h5M9 12h6M9 16h4" />
+                </symbol>
+                <symbol id="i-out" viewBox="0 0 24 24">
+                    <path
+                        d="M9 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h3M16 8l4 4-4 4M20 12H9"
+                    />
+                </symbol>
+                <symbol id="i-eye" viewBox="0 0 24 24">
+                    <path
+                        d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"
+                    />
+                    <circle cx="12" cy="12" r="3" />
+                </symbol>
+                <symbol id="i-info" viewBox="0 0 24 24">
+                    <circle cx="12" cy="12" r="9" />
+                    <path d="M12 11v5M12 8h.01" />
+                </symbol>
+                <symbol id="i-alert" viewBox="0 0 24 24">
+                    <path d="M12 3 2 20h20z" />
+                    <path d="M12 10v4.5M12 17.5h.01" />
+                </symbol>
+                <symbol id="i-x" viewBox="0 0 24 24">
+                    <path d="M6 6l12 12M18 6 6 18" />
+                </symbol>
+            </defs>
+        </svg>
 
-    <div class="app" id="app">
-      <div class="rail-scrim" id="rail-scrim" hidden></div>
-
-      <aside class="rail" id="rail" aria-label="Workspace">
-        <a class="brand" href="/" id="brand">
-          <img class="brand-mark" src="/logo.svg" alt="" width="30" height="30" />
-          <span class="brand-name">Neural<i>Pilot</i></span>
-        </a>
-
-        <button class="btn btn-primary btn-new" id="new-run" type="button">
-          <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
-          <span>New run</span>
-        </button>
-
-        <div class="rail-head">
-          <span>Recent runs</span>
-          <span class="rail-count mono" id="run-count">0</span>
+        <!-- ============ Sign in / sign up ============ -->
+        <div class="auth" id="auth" hidden>
+            <div class="auth-form">
+                <div class="auth-top">
+                    <img
+                        class="logo"
+                        data-logo
+                        src="/logo.svg?theme=dark"
+                        alt="Neural Pilot"
+                    />
+                    <button
+                        class="icon-btn theme-btn"
+                        type="button"
+                        aria-label="Switch theme"
+                    ></button>
+                </div>
+                <div class="auth-card">
+                    <h1 class="h1" id="a-title">Sign in to Neural<i>Pilot</i></h1>
+                    <p class="lede" id="a-sub">
+                        Start a run or reopen your previous ones. Each account
+                        sees only its own runs.
+                    </p>
+                    <form id="a-form" novalidate>
+                        <div class="field">
+                            <label class="label" for="a-email">Email</label>
+                            <input
+                                class="input"
+                                id="a-email"
+                                type="email"
+                                autocomplete="email"
+                                placeholder="you@company.com"
+                            />
+                        </div>
+                        <div class="field">
+                            <div class="label-row">
+                                <label class="label" for="a-pw">Password</label>
+                                <span class="hint" id="a-hint" hidden
+                                    >At least 8 characters.</span
+                                >
+                            </div>
+                            <div class="pw">
+                                <input
+                                    class="input"
+                                    id="a-pw"
+                                    type="password"
+                                    autocomplete="current-password"
+                                />
+                                <button
+                                    type="button"
+                                    id="a-eye"
+                                    aria-label="Show password"
+                                >
+                                    <svg class="i"><use href="#i-eye" /></svg>
+                                </button>
+                            </div>
+                        </div>
+                        <div
+                            class="notice is-error"
+                            id="a-error"
+                            role="alert"
+                            hidden
+                            style="margin-bottom: 16px"
+                        >
+                            <svg class="i"><use href="#i-alert" /></svg
+                            ><span id="a-error-t"></span>
+                        </div>
+                        <button
+                            class="btn btn-primary btn-block"
+                            id="a-btn"
+                            type="submit"
+                        >
+                            Log in
+                        </button>
+                    </form>
+                    <p class="auth-switch">
+                        <span id="a-q">No account?</span>
+                        <button
+                            class="btn-text btn"
+                            type="button"
+                            id="a-toggle"
+                        >
+                            Sign up
+                        </button>
+                    </p>
+                </div>
+            </div>
+            <aside class="auth-art" aria-label="How a run works">
+                <div class="route">
+                    <h2>
+                        From a CSV to a validated model, in a loop you can read.
+                    </h2>
+                    <div class="flow">
+                        <span class="token" aria-hidden="true"><i></i></span>
+                        <ol>
+                            <li>
+                                <span class="n agent"></span>
+                                <div>
+                                    <b>Understand</b>
+                                    <p>
+                                        Finds the target column and what you
+                                        care about.
+                                    </p>
+                                </div>
+                            </li>
+                            <li>
+                                <span class="n agent"></span>
+                                <div>
+                                    <b>Plan</b>
+                                    <p>
+                                        Picks one pipeline from trusted
+                                        scikit-learn, XGBoost and CatBoost
+                                        parts.
+                                    </p>
+                                </div>
+                            </li>
+                            <li>
+                                <span class="n agent"></span>
+                                <div>
+                                    <b>Verify and execute</b>
+                                    <p>
+                                        Checks the plan, then trains, tunes and
+                                        validates. The LLM never writes code.
+                                    </p>
+                                </div>
+                            </li>
+                            <li>
+                                <span class="n agent"></span>
+                                <div>
+                                    <b>Reflect and decide</b>
+                                    <p>
+                                        Accepts the result, refines it, replans
+                                        or stops.
+                                    </p>
+                                </div>
+                            </li>
+                        </ol>
+                    </div>
+                    <div class="key">
+                        <span><i class="a"></i>Agent reasons</span
+                        ><span><i class="e"></i>Engine does the work</span>
+                    </div>
+                    <p class="lede-sm">
+                        Reflection feeds back into planning until the result is
+                        accepted or the iteration limit is reached.
+                    </p>
+                </div>
+            </aside>
         </div>
-        <ul class="run-list" id="run-list" aria-live="polite"></ul>
 
-        <div class="rail-foot">
-          <div class="rail-model">
-            <span class="rail-label">Agent model</span>
-            <span class="mono" id="model-name">—</span>
-          </div>
-          <button
-            class="icon-btn"
-            type="button"
-            data-theme-toggle
-            aria-label="Switch theme"
-            title="Switch theme"
-          >
-            <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun" /></svg>
-            <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon" /></svg>
-          </button>
-        </div>
-      </aside>
+        <!-- ============ App shell ============ -->
+        <div class="app" id="app" hidden>
+            <div class="scrim" id="scrim"></div>
 
-      <div class="workspace">
-        <header class="topbar">
-          <button
-            class="icon-btn rail-toggle"
-            id="rail-toggle"
-            type="button"
-            aria-label="Open navigation"
-            aria-expanded="false"
-          >
-            <svg class="icon" aria-hidden="true"><use href="#i-menu" /></svg>
-          </button>
-          <nav class="crumbs" aria-label="Breadcrumb">
-            <span class="crumb" id="crumb-current">New run</span>
-            <span class="crumb crumb-run mono" id="crumb-run" hidden></span>
-          </nav>
-          <div class="topbar-right">
-            <span class="top-status" id="top-status" hidden></span>
-            <span class="model-chip" id="model-chip">Neural Pilot</span>
-            <button
-              class="icon-btn top-theme"
-              type="button"
-              data-theme-toggle
-              aria-label="Switch theme"
-              title="Switch theme"
-            >
-              <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun" /></svg>
-              <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon" /></svg>
-            </button>
-          </div>
-        </header>
+            <aside class="rail" id="rail" aria-label="Navigation">
+                <a
+                    class="rail-brand"
+                    href="#"
+                    id="brand-link"
+                    aria-label="Neural Pilot, new run"
+                >
+                    <img
+                        class="logo"
+                        data-logo
+                        src="/logo.svg?theme=dark"
+                        alt="Neural Pilot"
+                    />
+                </a>
+                <button class="btn btn-primary" type="button" id="new-run-btn">
+                    <svg class="i"><use href="#i-plus" /></svg>New run
+                </button>
+                <div class="rail-scroll">
+                    <p class="rail-title">
+                        <i><b>Your runs</b></i>
+                        <svg
+                            class="rail-wave"
+                            viewBox="0 0 72 16"
+                            preserveAspectRatio="none"
+                            aria-hidden="true"
+                            focusable="false"
+                        >
+                            <path
+                                d="M -24 8 q 6 -8 12 0 t 12 0 t 12 0 t 12 0 t 12 0 t 12 0 t 12 0 t 12 0"
+                                vector-effect="non-scaling-stroke"
+                            />
+                        </svg>
+                    </p>
+                    <div class="runs" id="runs-list"></div>
+                    <p class="hint" id="runs-empty" hidden>
+                        No runs yet. Start one from New run.
+                    </p>
+                    <div
+                        class="notice is-error"
+                        id="runs-error"
+                        role="alert"
+                        hidden
+                    >
+                        <svg class="i"><use href="#i-alert" /></svg
+                        ><span id="runs-error-t"></span>
+                    </div>
+                </div>
+                <div class="rail-foot">
+                    <span class="avatar" id="avatar" aria-hidden="true"></span>
+                    <div class="who">
+                        <b id="who-email"></b><span>Signed in</span>
+                    </div>
+                    <button
+                        class="icon-btn"
+                        type="button"
+                        id="logout-btn"
+                        aria-label="Log out"
+                        title="Log out"
+                    >
+                        <svg class="i"><use href="#i-out" /></svg>
+                    </button>
+                </div>
+            </aside>
 
-        <main class="stage" id="stage">
-          <!-- ================= NEW RUN ================= -->
-          <section class="screen screen-new" data-screen="new" id="screen-new">
-            <div class="new-grid">
-              <div class="new-main">
-                <header class="hero">
-                  <p class="eyebrow">Autonomous model studio</p>
-                  <h1>
-                    Describe the prediction.
-                    <span class="hero-dim">Neural Pilot runs the rest.</span>
-                  </h1>
-                  <p class="lede">
-                    Upload a CSV and a plain-English goal. Four agents plan the
-                    pipeline; a deterministic engine preprocesses, tunes, trains and
-                    scores it — recording every step.
-                  </p>
+            <div class="main">
+                <header class="bar">
+                    <button
+                        class="icon-btn menu-btn"
+                        type="button"
+                        id="menu-btn"
+                        aria-label="Open runs"
+                    >
+                        <svg class="i"><use href="#i-menu" /></svg>
+                    </button>
+                    <nav class="crumb" aria-label="Breadcrumb">
+                        <span>Runs</span><span aria-hidden="true">/</span
+                        ><b id="crumb">New run</b>
+                    </nav>
+                    <div class="bar-end">
+                        <div
+                            class="model"
+                            id="model-chip"
+                            title="Language model used for planning"
+                        >
+                            <i></i><span id="env-model">…</span>
+                        </div>
+                        <button
+                            class="icon-btn theme-btn"
+                            type="button"
+                            aria-label="Switch theme"
+                        ></button>
+                    </div>
                 </header>
 
-                <form class="card form-card" id="new-run-form" novalidate>
-                  <div class="field">
-                    <div class="field-head">
-                      <label class="label" for="dataset-input">Dataset</label>
-                      <span class="hint" id="dataset-limit">CSV</span>
-                    </div>
+                <main class="stage">
+                    <!-- NEW RUN -->
+                    <section class="screen col-narrow" data-screen="new" hidden>
+                        <div class="page-head">
+                            <h1 class="h1">
+                                Point it at a CSV. Tell it what to predict.
+                            </h1>
+                        </div>
 
-                    <div
-                      class="dropzone"
-                      id="dropzone"
-                      tabindex="0"
-                      role="button"
-                      aria-label="Upload a CSV dataset"
+                        <form class="card card-pad" id="new-form" novalidate>
+                            <div class="field">
+                                <span class="label" id="ds-label">Dataset</span>
+                                <input
+                                    id="file"
+                                    type="file"
+                                    accept=".csv"
+                                    hidden
+                                />
+                                <button
+                                    class="drop"
+                                    id="drop"
+                                    type="button"
+                                    aria-labelledby="ds-label drop-t"
+                                >
+                                    <span class="ic"
+                                        ><svg class="i">
+                                            <use href="#i-upload" /></svg
+                                    ></span>
+                                    <strong id="drop-t"
+                                        >Drop a CSV here, or browse</strong
+                                    >
+                                    <span id="drop-s"
+                                        >One file, with a header row</span
+                                    >
+                                </button>
+                                <div class="cols" id="cols" hidden></div>
+                            </div>
+
+                            <div class="field">
+                                <label class="label" for="goal-input"
+                                    >Prediction goal</label
+                                >
+                                <textarea
+                                    class="textarea"
+                                    id="goal-input"
+                                    placeholder="Predict whether a customer will churn. Accuracy matters most, but I also want to understand why."
+                                ></textarea>
+                            </div>
+
+                            <div
+                                class="notice is-error"
+                                id="new-error"
+                                role="alert"
+                                hidden
+                            >
+                                <svg class="i"><use href="#i-alert" /></svg
+                                ><span id="new-error-t"></span>
+                            </div>
+                            <div class="start-row" style="margin-top: 4px">
+                                <div class="run-limits">
+                                <div class="budget">
+                                    <span class="budget-l" id="budget-label"
+                                        >Time limit</span
+                                    >
+                                    <div
+                                        class="stepper"
+                                        role="group"
+                                        aria-labelledby="budget-label"
+                                    >
+                                        <button
+                                            type="button"
+                                            id="budget-dec"
+                                            aria-label="Less time"
+                                        >
+                                            &minus;
+                                        </button>
+                                        <output
+                                            id="budget-val"
+                                            aria-live="polite"
+                                            >15 min</output
+                                        >
+                                        <button
+                                            type="button"
+                                            id="budget-inc"
+                                            aria-label="More time"
+                                        >
+                                            +
+                                        </button>
+                                    </div>
+                                </div>
+                                <div class="budget">
+                                    <span class="budget-l" id="iter-label"
+                                        >Iterations</span
+                                    >
+                                    <div
+                                        class="stepper"
+                                        role="group"
+                                        aria-labelledby="iter-label"
+                                    >
+                                        <button
+                                            type="button"
+                                            id="iter-dec"
+                                            aria-label="Fewer iterations"
+                                        >
+                                            &minus;
+                                        </button>
+                                        <output
+                                            id="iter-val"
+                                            class="is-short"
+                                            aria-live="polite"
+                                            >5</output
+                                        >
+                                        <button
+                                            type="button"
+                                            id="iter-inc"
+                                            aria-label="More iterations"
+                                        >
+                                            +
+                                        </button>
+                                    </div>
+                                </div>
+                                </div>
+                                <button
+                                    class="btn btn-primary btn-block-sm start-btn"
+                                    id="start-btn"
+                                    type="submit"
+                                >
+                                    <span class="start-t">Start run</span>
+                                </button>
+                            </div>
+                        </form>
+                    </section>
+
+                    <!-- RUN (in progress, or failed / needs input) -->
+                    <section class="screen col-wide" data-screen="run" hidden>
+                        <div class="page-head">
+                            <div class="title-row">
+                                <h1 class="h1">
+                                    Run <span class="num" id="run-id">#</span>
+                                </h1>
+                                <span class="chip" id="run-chip"
+                                    ><span class="dot"></span
+                                    ><span id="run-chip-t">Running</span></span
+                                >
+                                <button
+                                    class="btn btn-quiet btn-sm title-end"
+                                    type="button"
+                                    id="stop-btn"
+                                    hidden
+                                >
+                                    Stop run
+                                </button>
+                            </div>
+                            <p class="goal" id="run-goal"></p>
+                        </div>
+
+                        <div class="run-grid">
+                            <div>
+                                <div class="card card-pad">
+                                    <div class="card-head">
+                                        <h2 class="h2">Agent activity</h2>
+                                        <div class="legend">
+                                            <span><i class="a"></i>Agent</span
+                                            ><span
+                                                ><i class="e"></i>Engine</span
+                                            >
+                                        </div>
+                                    </div>
+                                    <ol
+                                        class="feed"
+                                        id="feed"
+                                        aria-live="polite"
+                                        aria-label="Agent activity log"
+                                    ></ol>
+                                    <div class="working" id="working">
+                                        <i></i><i></i><i></i
+                                        ><span>Working</span>
+                                    </div>
+                                    <div
+                                        class="feed-foot"
+                                        id="feed-foot"
+                                        hidden
+                                    >
+                                        <span class="small"
+                                            >Run finished. The model and report
+                                            are saved.</span
+                                        >
+                                        <button
+                                            class="btn btn-primary btn-sm"
+                                            type="button"
+                                            id="view-report-btn"
+                                        >
+                                            View report
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <div
+                                    class="notice is-error"
+                                    id="run-error"
+                                    role="alert"
+                                    hidden
+                                    style="margin-top: 20px"
+                                >
+                                    <svg class="i"><use href="#i-alert" /></svg
+                                    ><span id="run-error-t"></span>
+                                    <button
+                                        class="btn btn-quiet btn-sm notice-end"
+                                        type="button"
+                                        id="retry-btn"
+                                        hidden
+                                    >
+                                        Retry run
+                                    </button>
+                                </div>
+
+                                <div class="card card-pad ask" id="ask" hidden>
+                                    <h2 class="h2">
+                                        Which column should it predict?
+                                    </h2>
+                                    <p
+                                        class="lede"
+                                        style="margin-top: 6px; font-size: 15px"
+                                        id="ask-q"
+                                    ></p>
+                                    <form class="row" id="ask-form">
+                                        <label class="sr" for="ask-in"
+                                            >Target column</label
+                                        >
+                                        <input
+                                            class="input"
+                                            id="ask-in"
+                                            placeholder="Exact column name"
+                                            autocomplete="off"
+                                        />
+                                        <button
+                                            class="btn btn-primary"
+                                            type="submit"
+                                        >
+                                            Continue
+                                        </button>
+                                    </form>
+                                    <div
+                                        class="notice is-error"
+                                        id="ask-error"
+                                        role="alert"
+                                        hidden
+                                        style="margin-top: 14px"
+                                    >
+                                        <svg class="i">
+                                            <use href="#i-alert" /></svg
+                                        ><span id="ask-error-t"></span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <aside class="aside" aria-label="Run progress">
+                                <div class="card card-pad prog">
+                                    <div
+                                        class="card-head"
+                                        style="margin-bottom: 14px"
+                                    >
+                                        <h2 class="h2">Progress</h2>
+                                    </div>
+                                    <dl>
+                                        <div>
+                                            <dt>Iteration</dt>
+                                            <dd class="num" id="p-iter">0</dd>
+                                        </div>
+                                        <div>
+                                            <dt>State</dt>
+                                            <dd id="p-state">Running</dd>
+                                        </div>
+                                        <div>
+                                            <dt>Best score</dt>
+                                            <dd class="num" id="p-best">-</dd>
+                                        </div>
+                                    </dl>
+                                    <hr />
+                                    <div id="path-live"></div>
+                                </div>
+                            </aside>
+                        </div>
+                    </section>
+
+                    <!-- REPORT -->
+                    <section
+                        class="screen col-wide"
+                        data-screen="report"
+                        hidden
                     >
-                      <input type="file" id="dataset-input" accept=".csv,text/csv" hidden />
-                      <div class="dropzone-idle" id="dropzone-idle">
-                        <span class="dropzone-icon">
-                          <svg class="icon" aria-hidden="true"><use href="#i-upload" /></svg>
-                        </span>
-                        <p><strong>Drop a CSV</strong> or <span class="link">browse files</span></p>
-                        <p class="hint">
-                          Parsed and profiled on this machine. Rows, columns, encodings and
-                          malformed input are validated before a run can start.
-                        </p>
-                      </div>
-                      <div class="dropzone-busy" id="dropzone-busy" hidden>
-                        <span class="spinner" aria-hidden="true"></span>
-                        <p>Validating dataset…</p>
-                      </div>
-                    </div>
-
-                    <div class="alert alert-error" id="dataset-error" hidden></div>
-
-                    <div class="dataset-panel" id="dataset-panel" hidden>
-                      <div class="dataset-head">
-                        <div class="dataset-title">
-                          <span class="dataset-icon">
-                            <svg class="icon" aria-hidden="true"><use href="#i-database" /></svg>
-                          </span>
-                          <div>
-                            <p class="dataset-name" id="dataset-name">dataset.csv</p>
-                            <p class="hint" id="dataset-size">—</p>
-                          </div>
+                        <div class="page-head">
+                            <div class="title-row">
+                                <h1 class="h1">
+                                    Run
+                                    <span class="num" id="report-id">#</span>
+                                </h1>
+                                <span class="chip is-done" id="report-chip"
+                                    ><span class="dot"></span>Finalized</span
+                                >
+                                <div class="head-actions">
+                                    <button
+                                        class="btn btn-quiet btn-sm"
+                                        type="button"
+                                        id="text-btn"
+                                    >
+                                        <svg class="i">
+                                            <use href="#i-text" /></svg
+                                        >Report text
+                                    </button>
+                                    <a
+                                        class="btn btn-primary btn-sm"
+                                        href="#"
+                                        id="download-link"
+                                        ><svg class="i">
+                                            <use href="#i-download" /></svg
+                                        >Download model</a
+                                    >
+                                </div>
+                            </div>
+                            <p class="goal" id="report-goal"></p>
                         </div>
-                        <button class="btn btn-quiet btn-sm" type="button" id="dataset-replace">
-                          Replace
-                        </button>
-                      </div>
 
-                      <div class="chip-row" id="dataset-chips"></div>
-                      <p class="target-line" id="target-suggestion"></p>
-                      <div class="alert alert-warn" id="dataset-warnings" hidden></div>
+                        <div
+                            class="notice is-warn"
+                            id="score-warning"
+                            hidden
+                            style="margin-bottom: 20px"
+                        ></div>
+                        <div
+                            class="notice is-warn"
+                            id="stop-reason"
+                            hidden
+                            style="margin-bottom: 20px"
+                        ></div>
 
-                      <details class="columns-details">
-                        <summary>
-                          <span>Dataset information</span>
-                          <span class="hint" id="column-count">0 columns</span>
-                          <svg class="icon chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
-                        </summary>
-                        <div class="table-wrap">
-                          <table class="table">
-                            <thead>
-                              <tr>
-                                <th>Column</th>
-                                <th>Role</th>
-                                <th>Type</th>
-                                <th class="num">Unique</th>
-                                <th class="num">Missing</th>
-                              </tr>
-                            </thead>
-                            <tbody id="columns-body"></tbody>
-                          </table>
+                        <div class="hero">
+                            <div class="card card-pad">
+                                <div class="card-head">
+                                    <h2 class="h2">Score by iteration</h2>
+                                    <span class="small" id="iter-used"></span>
+                                </div>
+                                <div id="path-report"></div>
+                            </div>
+                            <div class="card card-pad result">
+                                <span class="small">Winning model</span>
+                                <p class="family" id="r-family"></p>
+                                <div class="score">
+                                    <b class="num" id="r-score"></b
+                                    ><span>composite score</span>
+                                </div>
+                                <dl class="rows">
+                                    <div>
+                                        <dt id="r-holdout-label">
+                                            Holdout score
+                                        </dt>
+                                        <dd class="num">
+                                            <span id="r-holdout"></span
+                                            ><small id="r-holdout-sub"></small>
+                                        </dd>
+                                    </div>
+                                    <div>
+                                        <dt>Prediction speed</dt>
+                                        <dd class="num" id="r-latency"></dd>
+                                    </div>
+                                    <div>
+                                        <dt>Peak memory</dt>
+                                        <dd class="num" id="r-memory"></dd>
+                                    </div>
+                                </dl>
+                            </div>
                         </div>
-                      </details>
-                    </div>
-                  </div>
 
-                  <div class="field">
-                    <div class="field-head">
-                      <label class="label" for="goal-input">Prediction objective</label>
-                      <span class="hint" id="goal-count">0 / 2000</span>
-                    </div>
-                    <textarea
-                      id="goal-input"
-                      class="textarea"
-                      rows="4"
-                      maxlength="2000"
-                      placeholder="e.g. Predict which customers will churn next quarter. Prefer an interpretable model and keep latency under 50 ms per 1,000 rows."
-                      required
-                    ></textarea>
-                    <p class="hint">
-                      Name the outcome and any priorities. If the target is ambiguous, the run
-                      asks exactly one clarifying question.
-                    </p>
-                  </div>
+                        <div
+                            class="tabs"
+                            role="tablist"
+                            aria-label="Report sections"
+                        >
+                            <button
+                                role="tab"
+                                id="t-iter"
+                                aria-controls="p-iter-tab"
+                                aria-selected="true"
+                            >
+                                Iterations
+                            </button>
+                            <button
+                                role="tab"
+                                id="t-shap"
+                                aria-controls="p-shap-tab"
+                                aria-selected="false"
+                                tabindex="-1"
+                            >
+                                Top features
+                            </button>
+                            <button
+                                role="tab"
+                                id="t-data"
+                                aria-controls="p-data-tab"
+                                aria-selected="false"
+                                tabindex="-1"
+                            >
+                                Data and plan
+                            </button>
+                            <button
+                                role="tab"
+                                id="t-notes"
+                                aria-controls="p-notes-tab"
+                                aria-selected="false"
+                                tabindex="-1"
+                            >
+                                Notes
+                            </button>
+                        </div>
 
-                  <div class="limits">
-                    <div class="field">
-                      <label class="label" for="budget">Time limit</label>
-                      <div class="stepper">
-                        <button class="step" type="button" data-step="budget" data-delta="-15" aria-label="Decrease time limit">−</button>
-                        <input id="budget" class="input mono" type="number" min="15" max="120" step="15" value="30" />
-                        <span class="stepper-unit">min</span>
-                        <button class="step" type="button" data-step="budget" data-delta="15" aria-label="Increase time limit">+</button>
-                      </div>
-                    </div>
-                    <div class="field">
-                      <label class="label" for="iterations">Iteration cap</label>
-                      <div class="stepper">
-                        <button class="step" type="button" data-step="iterations" data-delta="-1" aria-label="Decrease iterations">−</button>
-                        <input id="iterations" class="input mono" type="number" min="2" max="10" step="1" value="5" />
-                        <span class="stepper-unit">iterations</span>
-                        <button class="step" type="button" data-step="iterations" data-delta="1" aria-label="Increase iterations">+</button>
-                      </div>
-                    </div>
-                  </div>
+                        <div
+                            class="card card-pad tabpanel"
+                            role="tabpanel"
+                            id="p-iter-tab"
+                            aria-labelledby="t-iter"
+                        >
+                            <div class="tbl-wrap">
+                                <table class="tbl">
+                                    <thead>
+                                        <tr>
+                                            <th>#</th>
+                                            <th>Plan</th>
+                                            <th>Challengers</th>
+                                            <th>Weakest block</th>
+                                            <th>Score</th>
+                                            <th>Decision</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="history"></tbody>
+                                </table>
+                            </div>
+                            <div
+                                class="notice"
+                                id="history-note-box"
+                                hidden
+                                style="margin-top: 16px"
+                            >
+                                <svg class="i"><use href="#i-info" /></svg
+                                ><span id="history-note"></span>
+                            </div>
+                            <p
+                                class="small"
+                                id="attempt-count"
+                                style="margin-top: 12px"
+                            ></p>
+                        </div>
 
-                  <div class="alert alert-error" id="form-error" hidden></div>
+                        <div
+                            class="card card-pad tabpanel"
+                            role="tabpanel"
+                            id="p-shap-tab"
+                            aria-labelledby="t-shap"
+                            hidden
+                        >
+                            <div class="card-head">
+                                <h2 class="h2">What drives the prediction</h2>
+                                <span class="small" id="shap-method"
+                                    >Mean absolute SHAP value</span
+                                >
+                            </div>
+                            <div class="shap" id="shap-list"></div>
+                            <p class="hint" id="no-shap" hidden>
+                                Feature importance could not be computed for
+                                this run.
+                            </p>
+                        </div>
 
-                  <div class="form-foot">
-                    <p class="hint" id="form-hint">A run needs a validated dataset and an objective.</p>
-                    <button class="btn btn-primary btn-start" id="start-run" type="submit">
-                      <span class="btn-label">Start run</span>
-                      <span class="btn-busy" hidden><span class="spinner spinner-sm" aria-hidden="true"></span>Starting…</span>
-                      <svg class="icon" aria-hidden="true"><use href="#i-arrow" /></svg>
-                    </button>
-                  </div>
-                </form>
-              </div>
+                        <div
+                            class="card card-pad tabpanel"
+                            role="tabpanel"
+                            id="p-data-tab"
+                            aria-labelledby="t-data"
+                            hidden
+                        >
+                            <dl class="facts" id="facts"></dl>
+                            <div
+                                class="excluded"
+                                id="excluded-note"
+                                hidden
+                            ></div>
+                        </div>
 
-              <aside class="new-aside">
-                <div class="card aside-card">
-                  <h2>How a run works</h2>
-                  <ol class="steps">
-                    <li>
-                      <span class="step-index mono">01</span>
-                      <div>
-                        <strong>Understand</strong>
-                        <p>Names the target, task type and objective weights; asks one question only when the target is unclear.</p>
-                      </div>
-                    </li>
-                    <li>
-                      <span class="step-index mono">02</span>
-                      <div>
-                        <strong>Plan</strong>
-                        <p>Picks one trusted pipeline from the component registry, informed by similar past runs.</p>
-                      </div>
-                    </li>
-                    <li>
-                      <span class="step-index mono">03</span>
-                      <div>
-                        <strong>Execute</strong>
-                        <p>The engine splits, preprocesses, tunes, trains, scores and saves the fitted pipeline.</p>
-                      </div>
-                    </li>
-                    <li>
-                      <span class="step-index mono">04</span>
-                      <div>
-                        <strong>Reflect</strong>
-                        <p>Diagnoses the weakest block and refines, replans or accepts on measured evidence.</p>
-                      </div>
-                    </li>
-                  </ol>
-                </div>
-
-                <div class="card aside-card">
-                  <h2>What you get</h2>
-                  <ul class="check-list">
-                    <li><svg class="icon" aria-hidden="true"><use href="#i-check" /></svg> Final report with measured metrics</li>
-                    <li><svg class="icon" aria-hidden="true"><use href="#i-check" /></svg> Iteration history and every decision</li>
-                    <li><svg class="icon" aria-hidden="true"><use href="#i-check" /></svg> Constraint checks and assumptions</li>
-                    <li><svg class="icon" aria-hidden="true"><use href="#i-check" /></svg> SHAP feature explanations</li>
-                    <li><svg class="icon" aria-hidden="true"><use href="#i-check" /></svg> Downloadable fitted model</li>
-                  </ul>
-                </div>
-              </aside>
+                        <div
+                            class="card card-pad tabpanel notes"
+                            role="tabpanel"
+                            id="p-notes-tab"
+                            aria-labelledby="t-notes"
+                            hidden
+                        >
+                            <div id="notes-groups"></div>
+                        </div>
+                    </section>
+                </main>
             </div>
-          </section>
+        </div>
 
-          <!-- ================= RUN ================= -->
-          <section class="screen screen-run" data-screen="run" id="screen-run" hidden>
-            <div class="run-head">
-              <div class="run-title">
-                <div class="run-meta">
-                  <span class="status-chip" id="run-status">Loading</span>
-                  <span class="run-id mono" id="run-id">—</span>
-                </div>
-                <h1 id="run-dataset">Loading run…</h1>
-                <p class="run-goal" id="run-goal"></p>
-              </div>
-              <div class="run-actions">
-                <button class="btn btn-quiet" id="cancel-run" type="button" hidden>Cancel</button>
-                <button class="btn btn-quiet" id="retry-run" type="button" hidden>Retry</button>
-                <a class="btn btn-primary" id="download-model" href="#" hidden>
-                  <svg class="icon" aria-hidden="true"><use href="#i-download" /></svg>
-                  Model
-                </a>
-              </div>
+        <dialog id="text-dlg" aria-labelledby="text-t">
+            <div class="dh">
+                <h2 class="h2" id="text-t">Report text</h2>
+                <button
+                    class="icon-btn"
+                    type="button"
+                    id="text-x"
+                    aria-label="Close"
+                >
+                    <svg class="i"><use href="#i-x" /></svg>
+                </button>
             </div>
-
-            <section class="card progress-card" id="progress-card">
-              <div class="progress-head">
-                <div class="progress-copy">
-                  <span class="label">Execution</span>
-                  <p class="progress-phase" id="progress-phase">Starting…</p>
-                </div>
-                <div class="progress-stats mono">
-                  <span id="progress-iteration">Iteration 0 / 5</span>
-                  <span id="progress-elapsed">—</span>
-                </div>
-              </div>
-              <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" id="progress-bar">
-                <div class="progress-fill" id="progress-fill"></div>
-              </div>
-            </section>
-
-            <div class="alert alert-error" id="run-error" hidden></div>
-
-            <section class="card clarification-card" id="clarification" hidden>
-              <div class="clarify-head">
-                <span class="badge">One question</span>
-                <h2>Confirm the target column</h2>
-              </div>
-              <p class="clarify-question" id="clarification-question"></p>
-              <div class="chip-row" id="clarification-columns"></div>
-              <form class="clarify-form" id="clarification-form">
-                <input
-                  class="input"
-                  id="clarification-answer"
-                  placeholder="Type the column name or choose one above"
-                  autocomplete="off"
-                  maxlength="500"
-                />
-                <button class="btn btn-primary" type="submit" id="clarification-submit">Submit answer</button>
-              </form>
-              <p class="hint" id="clarification-meta"></p>
-              <div class="alert alert-error" id="clarification-error" hidden></div>
-            </section>
-
-            <div class="stat-grid">
-              <div class="card stat">
-                <span class="stat-label">Iterations</span>
-                <span class="stat-value mono" id="stat-iterations">0</span>
-                <span class="stat-note" id="stat-iterations-note">of 5</span>
-              </div>
-              <div class="card stat">
-                <span class="stat-label">Composite score</span>
-                <span class="stat-value mono" id="stat-score">—</span>
-                <span class="stat-note" id="stat-score-note">accuracy · latency · interpretability</span>
-              </div>
-              <div class="card stat">
-                <span class="stat-label" id="stat-metric-label">Primary metric</span>
-                <span class="stat-value mono" id="stat-metric">—</span>
-                <span class="stat-note" id="stat-metric-note">measured on holdout</span>
-              </div>
-              <div class="card stat">
-                <span class="stat-label">Model family</span>
-                <span class="stat-value" id="stat-model">—</span>
-                <span class="stat-note" id="stat-model-note">best completed attempt</span>
-              </div>
+            <pre id="text-pre"></pre>
+            <div class="df">
+                <button
+                    class="btn btn-quiet btn-sm"
+                    type="button"
+                    id="text-copy"
+                >
+                    Copy</button
+                ><button
+                    class="btn btn-primary btn-sm"
+                    type="button"
+                    id="text-done"
+                >
+                    Close
+                </button>
             </div>
+        </dialog>
 
-            <div class="run-grid">
-              <section class="card activity-card">
-                <div class="card-head">
-                  <h2>Agent activity</h2>
-                  <span class="hint" id="activity-count"></span>
-                </div>
-                <ol class="activity" id="activity"></ol>
-                <p class="empty" id="activity-empty">Waiting for the first agent step…</p>
-              </section>
-
-              <div class="run-side">
-                <section class="card chart-card">
-                  <div class="card-head">
-                    <h2>Composite score</h2>
-                    <span class="hint">by iteration</span>
-                  </div>
-                  <div class="chart" id="score-chart"></div>
-                </section>
-
-                <section class="card metrics-card">
-                  <div class="card-head">
-                    <h2>Measured performance</h2>
-                    <span class="hint" id="metrics-note"></span>
-                  </div>
-                  <div id="metrics-body">
-                    <p class="empty">Metrics appear after the first measured pipeline.</p>
-                  </div>
-                </section>
-              </div>
-            </div>
-
-            <section class="card history-card">
-              <div class="card-head">
-                <h2>Iteration history</h2>
-                <span class="hint" id="history-note"></span>
-              </div>
-              <div class="table-wrap">
-                <table class="table history-table">
-                  <thead>
-                    <tr>
-                      <th class="num">#</th>
-                      <th>Pipeline</th>
-                      <th class="num" id="history-metric-head">Primary metric</th>
-                      <th class="num">Composite</th>
-                      <th>Weakest block</th>
-                      <th>Decision</th>
-                    </tr>
-                  </thead>
-                  <tbody id="history-body">
-                    <tr><td colspan="6" class="empty-cell">No iterations recorded yet.</td></tr>
-                  </tbody>
-                </table>
-              </div>
-            </section>
-
-            <!-- ================= FINAL REPORT ================= -->
-            <section class="report" id="report" hidden>
-              <div class="report-head">
-                <div>
-                  <p class="eyebrow">Final report</p>
-                  <h2 id="report-title">—</h2>
-                  <p class="lede" id="report-summary"></p>
-                </div>
-                <div class="report-actions">
-                  <a class="btn btn-primary" id="report-download" href="#">
-                    <svg class="icon" aria-hidden="true"><use href="#i-download" /></svg>
-                    Download model
-                  </a>
-                </div>
-              </div>
-
-              <div class="report-grid">
-                <section class="card">
-                  <h3>Run facts</h3>
-                  <dl class="facts" id="report-facts"></dl>
-                </section>
-                <section class="card">
-                  <h3>Selected pipeline</h3>
-                  <dl class="facts" id="report-pipeline"></dl>
-                </section>
-              </div>
-
-              <section class="card">
-                <div class="card-head">
-                  <h3>Performance</h3>
-                  <span class="hint" id="report-metrics-note"></span>
-                </div>
-                <div class="table-wrap">
-                  <table class="table">
-                    <thead>
-                      <tr>
-                        <th>Metric</th>
-                        <th class="num">Holdout</th>
-                        <th class="num">CV mean</th>
-                        <th class="num">CV std</th>
-                      </tr>
-                    </thead>
-                    <tbody id="report-metrics"></tbody>
-                  </table>
-                </div>
-              </section>
-
-              <section class="card">
-                <div class="card-head">
-                  <h3>Constraints</h3>
-                  <span class="hint" id="report-constraint-note"></span>
-                </div>
-                <div class="table-wrap">
-                  <table class="table">
-                    <thead>
-                      <tr>
-                        <th>Constraint</th>
-                        <th>Kind</th>
-                        <th class="num">Threshold</th>
-                        <th class="num">Measured</th>
-                        <th>Result</th>
-                      </tr>
-                    </thead>
-                    <tbody id="report-constraints"></tbody>
-                  </table>
-                </div>
-                <div class="alert alert-error" id="report-violations" hidden></div>
-              </section>
-
-              <div class="report-grid">
-                <section class="card">
-                  <h3>Assumptions</h3>
-                  <ul class="plain-list" id="report-assumptions"></ul>
-                </section>
-                <section class="card">
-                  <h3>Fallbacks &amp; limitations</h3>
-                  <ul class="plain-list" id="report-fallbacks"></ul>
-                </section>
-              </div>
-
-              <section class="card" id="report-shap" hidden>
-                <div class="card-head">
-                  <h3>SHAP explanations</h3>
-                  <span class="hint" id="report-shap-method"></span>
-                </div>
-                <p class="hint" id="report-shap-note"></p>
-                <div class="shap-list" id="report-shap-list"></div>
-              </section>
-
-              <section class="card">
-                <div class="card-head">
-                  <h3>Report text</h3>
-                  <button class="btn btn-quiet btn-sm" id="toggle-report-text" type="button">Show</button>
-                </div>
-                <pre class="report-text" id="report-text" hidden></pre>
-              </section>
-            </section>
-          </section>
-        </main>
-      </div>
-    </div>
-
-    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
-    <noscript>
-      <p class="noscript">Neural Pilot needs JavaScript enabled to run its console.</p>
-    </noscript>
-    <script type="module" src="/assets/__ASSET_VERSION__/js/app.js"></script>
-  </body>
+        <script type="module" src="/static/js/app.js"></script>
+    </body>
 </html>

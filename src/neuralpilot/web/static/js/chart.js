@@ -1,60 +1,66 @@
-/* A dependency-free SVG line chart of the composite score by iteration. */
+// Composite score by iteration, drawn as SVG. The vertical scale is fitted to
+// the scores it shows, so small differences between iterations stay visible.
 
-import { esc } from "./dom.js";
+/** Round the scores' range outward to steps of 0.02, with room to breathe. */
+function domain(scores) {
+  if (!scores.length) return { lo: 0.7, hi: 0.95 };
+  const lo = Math.max(0, Math.floor((Math.min(...scores) - 0.02) * 50) / 50);
+  const hi = Math.min(1, Math.max(lo + 0.06, Math.ceil((Math.max(...scores) + 0.01) * 50) / 50));
+  return { lo, hi };
+}
 
-export function renderScoreChart(container, iterations) {
-  if (!container) return;
-  const rows = (iterations || [])
-    .map((log) => ({
-      iteration: Number(log.iteration) || 0,
-      score: Number(log.composite_score) || 0,
-    }))
-    .sort((a, b) => a.iteration - b.iteration);
+export function pathChart({ scores, max, compact = false, animate = false, live = false }) {
+  const W = compact ? 268 : 600;
+  const H = compact ? 130 : 230;
+  const pl = compact ? 30 : 40;
+  const pr = compact ? 14 : 22;
+  const pt = compact ? 18 : 28;
+  const pb = 28;
+  const inset = compact ? 8 : 22;
+  const { lo, hi } = domain(scores);
+  const X = (i) => pl + inset + (i * (W - pl - pr - inset)) / Math.max(max - 1, 1);
+  const Y = (v) => pt + (1 - (v - lo) / (hi - lo)) * (H - pt - pb);
+  const best = scores.length ? scores.indexOf(Math.max(...scores)) : -1;
 
-  if (!rows.length) {
-    container.innerHTML =
-      '<p class="empty">The score appears after the first measured pipeline.</p>';
-    return;
+  const label = scores.length
+    ? scores.map((v, i) => `iteration ${i + 1}, ${v.toFixed(3)}`).join('; ')
+    : 'no scores yet';
+  let s = `<svg class="path${animate ? ' draw' : ''}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Composite score by iteration: ${label}">`;
+
+  [0, 1, 2, 3].forEach((k) => {
+    const v = lo + (k * (hi - lo)) / 3;
+    s += `<line class="grid" x1="${pl}" x2="${W - pr}" y1="${Y(v)}" y2="${Y(v)}"/>` +
+      `<text x="${pl - 8}" y="${Y(v) + 4}" text-anchor="end">${v.toFixed(2)}</text>`;
+  });
+
+  for (let i = 0; i < max; i++) {
+    s += `<line class="slot" x1="${X(i)}" x2="${X(i)}" y1="${pt - 6}" y2="${H - pb}"/>` +
+      `<text x="${X(i)}" y="${H - 8}" text-anchor="middle">${i + 1}</text>`;
   }
 
-  const width = 520;
-  const height = 186;
-  const pad = { top: 16, right: 16, bottom: 26, left: 36 };
-  const innerW = width - pad.left - pad.right;
-  const innerH = height - pad.top - pad.bottom;
-  const maxY = Math.max(1, ...rows.map((row) => row.score));
-  const first = rows[0].iteration;
-  const last = rows[rows.length - 1].iteration;
-  const span = Math.max(1, last - first);
+  if (scores.length > 1) {
+    const d = scores.map((v, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)} ${Y(v).toFixed(1)}`).join(' ');
+    s += `<path class="line" pathLength="1" d="${d}"/>`;
+  }
 
-  const x = (iteration) =>
-    rows.length === 1
-      ? pad.left + innerW / 2
-      : pad.left + ((iteration - first) / span) * innerW;
-  const y = (score) => pad.top + (1 - score / maxY) * innerH;
+  // Iterations not run yet are shown as empty slots.
+  for (let i = scores.length; i < max; i++) {
+    s += `<circle class="ghost" cx="${X(i)}" cy="${(pt + (H - pb)) / 2 + 20}" r="4"/>`;
+  }
 
-  const gridLines = [0, 0.25, 0.5, 0.75, 1]
-    .map((share) => {
-      const value = share * maxY;
-      const yPos = y(value);
-      return `<line class="grid-line" x1="${pad.left}" y1="${yPos}" x2="${width - pad.right}" y2="${yPos}" /><text class="axis-label" x="${pad.left - 6}" y="${yPos + 3}" text-anchor="end">${value.toFixed(2)}</text>`;
-    })
-    .join("");
+  scores.forEach((v, i) => {
+    const isBest = i === best && !live;
+    if (isBest) s += `<circle class="halo" cx="${X(i)}" cy="${Y(v)}" r="13"/>`;
+    s += `<circle class="pt${isBest ? ' best' : ''}" cx="${X(i)}" cy="${Y(v)}" r="${isBest ? 6.5 : 5}">` +
+      `<title>Iteration ${i + 1}: ${v.toFixed(3)}</title></circle>`;
+    if (!compact || i === scores.length - 1) {
+      s += `<text class="val${isBest ? ' best' : ''}" x="${X(i)}" y="${Y(v) - (isBest ? 16 : 12)}" text-anchor="middle">${v.toFixed(3)}</text>`;
+    }
+  });
 
-  const line = rows.map((row) => `${x(row.iteration)},${y(row.score)}`).join(" ");
-  const points = rows
-    .map(
-      (row) => `
-      <circle class="point" cx="${x(row.iteration)}" cy="${y(row.score)}" r="3.4" />
-      <text class="point-label" x="${x(row.iteration)}" y="${y(row.score) - 10}" text-anchor="middle">${esc(row.score.toFixed(3))}</text>
-      <text class="axis-label" x="${x(row.iteration)}" y="${height - 8}" text-anchor="middle">i${esc(row.iteration)}</text>`,
-    )
-    .join("");
-
-  container.innerHTML = `
-    <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Composite score by iteration">
-      ${gridLines}
-      <polyline class="series" points="${line}" />
-      ${points}
-    </svg>`;
+  if (live && scores.length) {
+    const last = scores.length - 1;
+    s += `<circle class="live" cx="${X(last)}" cy="${Y(scores[last])}" r="6"/>`;
+  }
+  return `${s}</svg>`;
 }

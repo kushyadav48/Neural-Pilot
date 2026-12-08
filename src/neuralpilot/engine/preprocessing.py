@@ -1,306 +1,157 @@
-"""Preprocessing construction: column transforms, imputation, scaling, encoding.
+"""Preprocessing (engine component 2).
 
-The output is a scikit-learn ``ColumnTransformer`` that is always fitted *inside*
-the pipeline on the training rows only. Nothing here calls ``fit``: the CV fold
-or the final training fit does, so a test row can never influence an imputer
-statistic, a scaler mean or an encoder's categories.
+Builds the impute -> scale / impute -> encode ColumnTransformer. It is only
+ever fitted inside a Pipeline, so every CV fold fits its own imputers,
+scalers and encoders on that fold's training rows.
 
-Supported steps, matching ``schemas.PreprocessingStep``:
-
-- encoder: ``OneHotEncoder`` or ``OrdinalEncoder`` (registry-validated params);
-- scaler: ``MinMaxScaler``, ``RobustScaler`` or ``StandardScaler``;
-- missing-value imputation is always applied per column kind (median for
-  numeric, most frequent for categorical), including all-missing columns;
-- column transformations convert datetimes to epoch seconds and booleans to
-  integers before they reach the transformer.
-
-Numeric columns are scaled only when the plan asks for a scaler — a tree model
-does not need it. Categorical columns are always encoded, because no estimator
-accepts strings.
+Planner-supplied `PreprocessingStep.params` are passed through only after
+validation against a per-component whitelist; anything unknown or out of
+range is dropped and recorded as a plan adjustment instead of being
+silently ignored or crashing at fit time.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
-import numpy as np
-import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 
-from .. import config, registry
-from ..errors import InvalidPlanError
-from ..schemas import PreprocessingStep
+from ..registry import resolve_component
+from ..schemas import PlanSpec
 
-__all__ = [
-    "ColumnTransformResult",
-    "PreprocessingLayout",
-    "build_preprocessor",
-    "describe_preprocessing",
-    "plan_preprocessing",
-    "preprocessor_feature_names",
-    "transform_columns",
-]
+IMPUTATION = "median/most_frequent"  # fixed for now; part of the plan signature
 
 
-@dataclass(frozen=True)
-class ColumnTransformResult:
-    frame: pd.DataFrame
-    notes: list[str] = field(default_factory=list)
-    transformed: dict[str, str] = field(default_factory=dict)
+def _bool(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("must be true or false")
+    return value
 
 
-@dataclass(frozen=True)
-class PreprocessingLayout:
-    """Which columns go through which transformer, and which steps were used."""
+def _range_tuple(lo_min: float | None, hi_max: float | None) -> Callable[[Any], tuple[float, float]]:
+    def check(value: Any) -> tuple[float, float]:
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            raise ValueError("must be a pair [low, high]")
+        lo, hi = float(value[0]), float(value[1])
+        if lo >= hi or (lo_min is not None and lo < lo_min) or (hi_max is not None and hi > hi_max):
+            raise ValueError("out of range")
+        return (lo, hi)
 
-    numeric_columns: list[str]
-    categorical_columns: list[str]
-    encoder: str | None
-    encoder_params: dict[str, Any]
-    scaler: str | None
-    scaler_params: dict[str, Any]
-    notes: list[str] = field(default_factory=list)
+    return check
 
 
-def transform_columns(
-    frame: pd.DataFrame, *, datetime_columns: Sequence[str] = ()
-) -> ColumnTransformResult:
-    """Apply per-row column transforms; safe to fit outside a train/test split."""
-    if not isinstance(frame, pd.DataFrame):
-        raise TypeError("column transformation needs a pandas DataFrame")
-    output = frame.copy()
+def _min_frequency(value: Any) -> int | float:
+    if isinstance(value, bool):
+        raise ValueError("must be a number")
+    if isinstance(value, int) and value >= 1:
+        return value
+    if isinstance(value, float) and 0 < value < 1:
+        return value
+    raise ValueError("must be an integer >= 1 or a fraction in (0, 1)")
+
+
+def _max_categories(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 2:
+        raise ValueError("must be an integer >= 2")
+    return value
+
+
+_PARAM_VALIDATORS: dict[str, dict[str, Callable[[Any], Any]]] = {
+    "OneHotEncoder": {"min_frequency": _min_frequency, "max_categories": _max_categories},
+    "OrdinalEncoder": {},
+    "StandardScaler": {"with_mean": _bool, "with_std": _bool},
+    "MinMaxScaler": {"feature_range": _range_tuple(None, None), "clip": _bool},
+    "RobustScaler": {
+        "with_centering": _bool,
+        "with_scaling": _bool,
+        "quantile_range": _range_tuple(0.0, 100.0),
+    },
+}
+
+
+def validate_params(component: str, params: dict) -> tuple[dict, list[str]]:
+    """Keep only whitelisted, valid params. Returns (clean_params, notes)."""
+    allowed = _PARAM_VALIDATORS.get(component, {})
+    clean: dict = {}
     notes: list[str] = []
-    transformed: dict[str, str] = {}
-    hinted = set(datetime_columns)
-
-    for name in output.columns:
-        series = output[name]
-        if pd.api.types.is_datetime64_any_dtype(series) or name in hinted:
-            output[name] = _datetime_seconds(series)
-            transformed[name] = "datetime -> epoch seconds"
+    for key, value in params.items():
+        validator = allowed.get(key)
+        if validator is None:
+            notes.append(f"{component}: ignored unsupported parameter '{key}'")
             continue
-        if pd.api.types.is_bool_dtype(series):
-            output[name] = series.astype("int8")
-            transformed[name] = "bool -> int8"
-            continue
-        if isinstance(series.dtype, pd.CategoricalDtype):
-            output[name] = series.astype(object)
-            transformed[name] = "category -> object"
-    if transformed:
-        notes.append(
-            "column transformations: "
-            + ", ".join(f"{name} ({kind})" for name, kind in transformed.items())
-        )
-    return ColumnTransformResult(frame=output, notes=notes, transformed=transformed)
-
-
-def plan_preprocessing(
-    frame: pd.DataFrame, steps: Sequence[PreprocessingStep]
-) -> PreprocessingLayout:
-    """Resolve the plan's encoder and scaler against the frame's column kinds."""
-    numeric, categorical = _column_kinds(frame)
-    encoder_step = None
-    scaler_step = None
-    notes: list[str] = []
-
-    for step in steps:
-        if step.category == "encoder":
-            if encoder_step is None:
-                encoder_step = step
-            else:
-                notes.append(
-                    f"additional encoder '{step.component}' ignored; one encoder is applied"
-                )
-        elif step.category == "scaler":
-            if scaler_step is None:
-                scaler_step = step
-            else:
-                notes.append(
-                    f"additional scaler '{step.component}' ignored; one scaler is applied"
-                )
-        else:
-            raise InvalidPlanError(
-                f"'{step.category}' is not a preprocessing category in this engine"
-            )
-
-    if not numeric and not categorical:
-        raise InvalidPlanError("the dataset has no usable feature columns")
-
-    encoder = encoder_step.component if encoder_step else None
-    encoder_params = dict(encoder_step.params) if encoder_step else {}
-    if categorical and encoder is None:
-        cardinality = int(
-            max((frame[name].nunique(dropna=True) for name in categorical), default=0)
-        )
-        encoder, reason = registry.default_encoder(cardinality)
-        encoder_params = {}
-        notes.append(f"no encoder was planned; {encoder} used ({reason})")
-    if not categorical and encoder is not None:
-        notes.append(f"encoder '{encoder}' skipped: no categorical feature to encode")
-        encoder = None
-        encoder_params = {}
-    if not numeric and scaler_step is not None:
-        notes.append(f"scaler '{scaler_step.component}' skipped: no numeric feature to scale")
-
-    scaler = scaler_step.component if scaler_step and numeric else None
-    scaler_params = dict(scaler_step.params) if scaler_step and numeric else {}
-    return PreprocessingLayout(
-        numeric_columns=numeric,
-        categorical_columns=categorical,
-        encoder=encoder,
-        encoder_params=encoder_params,
-        scaler=scaler,
-        scaler_params=scaler_params,
-        notes=notes,
-    )
+        try:
+            clean[key] = validator(value)
+        except (TypeError, ValueError) as exc:
+            notes.append(f"{component}: ignored invalid {key}={value!r} ({exc})")
+    return clean, notes
 
 
 def build_preprocessor(
-    frame: pd.DataFrame,
-    steps: Sequence[PreprocessingStep],
-    *,
-    numeric_impute: str | None = None,
-    categorical_impute: str | None = None,
-) -> ColumnTransformer:
-    """Build (never fit) the column transformer for ``frame``."""
-    layout = plan_preprocessing(frame, steps)
-    transformers: list[tuple[str, Pipeline, list[str]]] = []
+    plan: PlanSpec,
+    categorical_cols: list[str],
+    numeric_cols: list[str],
+    categorical_cardinality: int | None,
+) -> tuple[ColumnTransformer, list[dict], list[str]]:
+    """Returns (preprocessor, fallbacks, adjustments)."""
+    fallbacks: list[dict] = []
+    adjustments: list[str] = []
+    encoder_step = next((s for s in plan.preprocessing if s.category == "encoder"), None)
+    scaler_step = next((s for s in plan.preprocessing if s.category == "scaler"), None)
 
-    if layout.numeric_columns:
-        numeric_steps: list[tuple[str, Any]] = [
-            (
-                "impute",
-                SimpleImputer(
-                    strategy=numeric_impute or config.NUMERIC_IMPUTE_STRATEGY,
-                    keep_empty_features=True,
-                ),
-            )
-        ]
-        if layout.scaler:
-            numeric_steps.append(
-                (
-                    "scale",
-                    registry.build_component(
-                        "scaler", layout.scaler, params=layout.scaler_params
-                    ),
-                )
-            )
-        transformers.append(
-            ("numeric", Pipeline(numeric_steps), list(layout.numeric_columns))
-        )
-
-    if layout.categorical_columns and layout.encoder:
-        encoder = registry.build_component(
-            "encoder",
-            layout.encoder,
-            params=_encoder_params(layout.encoder, layout.encoder_params),
-        )
-        transformers.append(
-            (
-                "categorical",
-                Pipeline(
-                    [
-                        (
-                            "impute",
-                            SimpleImputer(
-                                strategy=categorical_impute
-                                or config.CATEGORICAL_IMPUTE_STRATEGY,
-                                keep_empty_features=True,
-                            ),
-                        ),
-                        ("encode", encoder),
-                    ]
-                ),
-                list(layout.categorical_columns),
-            )
-        )
-
-    if not transformers:  # pragma: no cover - plan_preprocessing guards this
-        raise InvalidPlanError("preprocessing produced no transformer")
-
-    return ColumnTransformer(
-        transformers,
-        remainder="drop",
-        sparse_threshold=0.0,
-        verbose_feature_names_out=False,
+    encoder_spec, encoder_fb = resolve_component(
+        "encoder",
+        encoder_step.component if encoder_step else "OneHotEncoder",
+        categorical_cardinality=categorical_cardinality,
     )
+    if encoder_fb:
+        fallbacks.append(encoder_fb.to_dict())
+    scaler_spec, scaler_fb = resolve_component(
+        "scaler", scaler_step.component if scaler_step else "StandardScaler"
+    )
+    if scaler_fb:
+        fallbacks.append(scaler_fb.to_dict())
 
-
-def describe_preprocessing(
-    frame: pd.DataFrame, steps: Sequence[PreprocessingStep]
-) -> dict[str, Any]:
-    """The selected preprocessing components, for execution diagnostics."""
-    layout = plan_preprocessing(frame, steps)
-    return {
-        "encoder": layout.encoder,
-        "encoder_params": dict(layout.encoder_params),
-        "scaler": layout.scaler,
-        "scaler_params": dict(layout.scaler_params),
-        "n_numeric": len(layout.numeric_columns),
-        "n_categorical": len(layout.categorical_columns),
-        "numeric_columns": list(layout.numeric_columns),
-        "categorical_columns": list(layout.categorical_columns),
-        "notes": list(layout.notes),
-    }
-
-
-def preprocessor_feature_names(preprocessor: ColumnTransformer) -> list[str]:
-    """Output feature names, or an empty list when the transformer cannot name them."""
-    try:
-        return [str(name) for name in preprocessor.get_feature_names_out()]
-    except Exception:  # pragma: no cover - defensive; sklearn names these reliably
-        return []
-
-
-# --- Internals ------------------------------------------------------------------
-
-
-def _column_kinds(frame: pd.DataFrame) -> tuple[list[str], list[str]]:
-    numeric: list[str] = []
-    categorical: list[str] = []
-    for name in frame.columns:
-        series = frame[name]
-        if pd.api.types.is_datetime64_any_dtype(series):
-            raise InvalidPlanError(
-                f"datetime column '{name}' was not transformed before preprocessing"
-            )
-        if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
-            numeric.append(str(name))
+    # Params only apply to the component they were written for.
+    encoder_params: dict = {}
+    if encoder_step and encoder_step.params:
+        if encoder_fb:
+            adjustments.append(f"{encoder_step.component}: parameters dropped after fallback to {encoder_spec.name}")
         else:
-            categorical.append(str(name))
-    return numeric, categorical
-
-
-def _encoder_params(name: str, params: dict[str, Any]) -> dict[str, Any]:
-    """Fill the constructor defaults each encoder needs to accept unseen data."""
-    values = dict(params)
-    if name == "OneHotEncoder":
-        values.setdefault("handle_unknown", "ignore")
-        values.setdefault("sparse_output", False)
-        if (
-            values.get("handle_unknown") == "infrequent_if_exist"
-            and "min_frequency" not in values
-            and "max_categories" not in values
-        ):
-            values["min_frequency"] = 1
-    elif name == "OrdinalEncoder":
-        values.setdefault("handle_unknown", "use_encoded_value")
-        if values["handle_unknown"] == "use_encoded_value":
-            values.setdefault("unknown_value", -1)
-            values.setdefault("encoded_missing_value", -1)
+            encoder_params, notes = validate_params(encoder_spec.name, encoder_step.params)
+            adjustments.extend(notes)
+    scaler_params: dict = {}
+    if scaler_step and scaler_step.params:
+        if scaler_fb:
+            adjustments.append(f"{scaler_step.component}: parameters dropped after fallback to {scaler_spec.name}")
         else:
-            values.pop("unknown_value", None)
-    return values
+            scaler_params, notes = validate_params(scaler_spec.name, scaler_step.params)
+            adjustments.extend(notes)
+
+    transformers = []
+    if numeric_cols:
+        numeric_pipeline = Pipeline(
+            [("imputer", SimpleImputer(strategy="median")), ("scaler", scaler_spec.build(**scaler_params))]
+        )
+        transformers.append(("numeric", numeric_pipeline, numeric_cols))
+    if categorical_cols:
+        categorical_pipeline = Pipeline(
+            [
+                ("imputer", SimpleImputer(strategy="most_frequent")),
+                ("encoder", encoder_spec.build(**encoder_params)),
+            ]
+        )
+        transformers.append(("categorical", categorical_pipeline, categorical_cols))
+
+    preprocessor = ColumnTransformer(transformers, remainder="drop")
+    return preprocessor, fallbacks, adjustments
 
 
-def _datetime_seconds(series: pd.Series) -> pd.Series:
-    parsed = pd.to_datetime(series, errors="coerce", format="mixed")
-    if getattr(parsed.dt, "tz", None) is not None:
-        parsed = parsed.dt.tz_convert(None)
-    numeric = parsed.astype("int64").astype("float64")
-    numeric[parsed.isna().to_numpy()] = np.nan
-    return pd.Series(numeric / 1_000_000_000.0, index=series.index, name=series.name)
+def estimate_encoded_width(
+    encoder_name: str, numeric_cols: list[str], categorical_cardinalities: list[int]
+) -> int:
+    """Approximate post-preprocessing feature count (used by FE width guards)."""
+    if encoder_name == "OneHotEncoder":
+        return len(numeric_cols) + sum(categorical_cardinalities)
+    return len(numeric_cols) + len(categorical_cardinalities)

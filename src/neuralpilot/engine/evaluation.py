@@ -1,22 +1,19 @@
-"""Metric computation, CV scoring and latency measurement.
+"""Evaluation (engine component 7).
 
-Classification reports accuracy, balanced accuracy, weighted F1 and macro F1, and
-ROC AUC when scores are available. Regression reports R², RMSE and MAE. The
-primary metric is chosen deterministically: ``f1_weighted`` normally,
-``f1_macro`` when the target is imbalanced (macro F1 weights the rare class
-equally, which weighted F1 hides), and ``r2`` for regression.
-
-Every metric is computed on rows the model did not fit on — CV folds or the
-holdout. A metric that is undefined for a fold (one class in a validation split,
-one row) is omitted, never faked with a zero. A fold that fails to fit raises
-``TrainingError``; scoring errors are not swallowed.
+One primary metric drives HPO, selection and reporting (audit G8).
+Attempts are compared on CV over the training split; the holdout is
+scored separately and only once per run (audit G7). Latency is measured
+in absolute terms — milliseconds per 1 000 predicted rows — so it means
+the same thing in every iteration (audit G6).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from typing import Any
+import io
+import time
+import warnings
 
+import joblib
 import numpy as np
 import pandas as pd
 from sklearn.metrics import (
@@ -24,239 +21,156 @@ from sklearn.metrics import (
     balanced_accuracy_score,
     f1_score,
     mean_absolute_error,
-    mean_squared_error,
     r2_score,
     roc_auc_score,
+    root_mean_squared_error,
 )
+from sklearn.model_selection import cross_validate
 
 from .. import config
-from ..errors import TrainingError
-from ..schemas import MetricSummary, ProblemType
+from ..schemas import MetricSummary, ProblemType, RequirementSpec
 
-__all__ = [
-    "CLASSIFICATION_METRICS",
-    "REGRESSION_METRICS",
-    "compute_metrics",
-    "cross_validate_pipeline",
-    "evaluate_fitted",
-    "latency_ms_per_1k",
-    "metric_direction",
-    "predict_scores",
-    "resolve_primary_metric",
-]
-
-CLASSIFICATION_METRICS = ("accuracy", "balanced_accuracy", "f1_weighted", "f1_macro")
+CLASSIFICATION_METRICS = ("accuracy", "balanced_accuracy", "f1_weighted", "f1_macro", "roc_auc")
 REGRESSION_METRICS = ("r2", "rmse", "mae")
-_MINIMIZE = frozenset({"rmse", "mae"})
+_LOWER_IS_BETTER = frozenset({"rmse", "mae"})
 
 
-def resolve_primary_metric(
-    problem_type: ProblemType,
+def greater_is_better(metric: str) -> bool:
+    return metric not in _LOWER_IS_BETTER
+
+
+def sklearn_scorer(metric: str, n_classes: int) -> str:
+    if metric == "roc_auc":
+        return "roc_auc" if n_classes <= 2 else "roc_auc_ovr_weighted"
+    return {"rmse": "neg_root_mean_squared_error", "mae": "neg_mean_absolute_error"}.get(metric, metric)
+
+
+def minority_share(y: pd.Series) -> float:
+    counts = y.value_counts(normalize=True)
+    return float(counts.min()) if len(counts) else 1.0
+
+
+def resolve_primary_metric(requirement: RequirementSpec, y: pd.Series) -> tuple[str, bool, list[str]]:
+    """Returns (primary_metric, use_balanced_class_weights, notes).
+
+    Classification default: f1_weighted, or f1_macro when the minority class
+    is under config.IMBALANCE_MINORITY_SHARE (then class weights are used
+    too). Regression default: r2. A requested metric is honoured when it is
+    valid for the task (roc_auc only for binary targets).
+    """
+    notes: list[str] = []
+    if requirement.problem_type == "classification":
+        imbalanced = y.nunique() > 1 and minority_share(y) < config.IMBALANCE_MINORITY_SHARE
+        default = "f1_macro" if imbalanced else "f1_weighted"
+        if imbalanced:
+            notes.append(
+                f"minority class share {minority_share(y):.1%} < {config.IMBALANCE_MINORITY_SHARE:.0%}: "
+                "using balanced class weights where supported"
+            )
+        requested = requirement.primary_metric
+        if requested in CLASSIFICATION_METRICS and not (requested == "roc_auc" and y.nunique() > 2):
+            return requested, imbalanced, notes
+        if requested is not None:
+            notes.append(f"primary_metric '{requested}' not valid for this target; used {default}")
+        return default, imbalanced, notes
+
+    requested = requirement.primary_metric
+    if requested in REGRESSION_METRICS:
+        return requested, False, notes
+    if requested is not None:
+        notes.append(f"primary_metric '{requested}' not valid for regression; used r2")
+    return "r2", False, notes
+
+
+def _scorers(problem_type: ProblemType, n_classes: int) -> dict[str, str]:
+    names = CLASSIFICATION_METRICS if problem_type == "classification" else REGRESSION_METRICS
+    return {m: sklearn_scorer(m, n_classes) for m in names}
+
+
+def cv_evaluate(
+    pipeline,
+    X: pd.DataFrame,
+    y: pd.Series,
     *,
-    class_distribution: dict[str, int] | None = None,
-    minority_share: float | None = None,
-) -> str:
-    """The metric a run is selected on, from the task and the class balance."""
-    if problem_type == "regression":
-        return "r2"
-    if problem_type != "classification":
-        raise ValueError(f"unsupported problem type '{problem_type}'")
-    if minority_share is None and class_distribution:
-        counts = [int(value) for value in class_distribution.values() if value > 0]
-        if len(counts) >= 2:
-            minority_share = min(counts) / sum(counts)
-    if minority_share is not None and minority_share < config.IMBALANCE_MINORITY_SHARE:
-        return "f1_macro"
-    return "f1_weighted"
+    cv,
+    groups: np.ndarray | None,
+    problem_type: ProblemType,
+) -> dict[str, MetricSummary]:
+    """CV score of a fixed pipeline on training rows. Metrics that cannot be
+    computed (e.g. ROC AUC without predict_proba) are omitted."""
+    n_classes = int(y.nunique()) if problem_type == "classification" else 0
+    scorers = _scorers(problem_type, n_classes)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        scores = cross_validate(pipeline, X, y, cv=cv, groups=groups, scoring=scorers, error_score=np.nan)
+    summary: dict[str, MetricSummary] = {}
+    for metric in scorers:
+        folds = np.asarray(scores[f"test_{metric}"], dtype=float)
+        if not greater_is_better(metric):
+            folds = -folds
+        if np.isnan(folds).any():
+            continue
+        summary[metric] = MetricSummary(
+            mean=float(folds.mean()), std=float(folds.std()), folds=[float(v) for v in folds]
+        )
+    return summary
 
 
-def metric_direction(metric: str) -> str:
-    """``"minimize"`` for error metrics, ``"maximize"`` otherwise."""
-    return "minimize" if metric in _MINIMIZE else "maximize"
+def flat_metrics(cv: dict[str, MetricSummary]) -> dict[str, float]:
+    """CV means as a flat dict, with the legacy 'f1' alias (= f1_weighted)."""
+    flat = {name: summary.mean for name, summary in cv.items()}
+    if "f1_weighted" in flat:
+        flat["f1"] = flat["f1_weighted"]
+    return flat
 
 
 def compute_metrics(
-    y_true: Sequence[Any],
-    y_pred: Sequence[Any],
-    *,
-    problem_type: ProblemType,
-    y_score: Any | None = None,
+    pipeline, X: pd.DataFrame, y: pd.Series, problem_type: ProblemType
 ) -> dict[str, float]:
-    """Metrics for one prediction set; undefined metrics are omitted."""
-    truth = np.asarray(y_true)
-    predicted = np.asarray(y_pred)
-    if len(truth) != len(predicted):
-        raise ValueError("y_true and y_pred must have the same length")
-    if len(truth) == 0:
-        return {}
-
+    y_pred = pipeline.predict(X)
     if problem_type == "classification":
-        return _classification_metrics(truth, predicted, y_score)
-    if problem_type == "regression":
-        return _regression_metrics(truth.astype(float), predicted.astype(float))
-    raise ValueError(f"unsupported problem type '{problem_type}'")
-
-
-def cross_validate_pipeline(
-    build_pipeline: Callable[[], Any],
-    features: pd.DataFrame,
-    target: pd.Series,
-    folds: Sequence[tuple[np.ndarray, np.ndarray]],
-    *,
-    problem_type: ProblemType,
-) -> dict[str, MetricSummary]:
-    """Fit one fresh pipeline per fold and summarise its metrics."""
-    if not folds:
-        raise TrainingError("cross-validation needs at least one fold")
-    collected: dict[str, list[float]] = {}
-    for fold_index, (train_pos, val_pos) in enumerate(folds):
-        pipeline = build_pipeline()
-        try:
-            pipeline.fit(
-                features.iloc[train_pos].reset_index(drop=True),
-                target.iloc[train_pos].reset_index(drop=True),
-            )
-            predictions = pipeline.predict(
-                features.iloc[val_pos].reset_index(drop=True)
-            )
-        except Exception as exc:
-            raise TrainingError(
-                f"cross-validation fold {fold_index + 1} failed: {type(exc).__name__}: {exc}",
-                details={"fold": fold_index + 1, "n_folds": len(folds)},
-            ) from exc
-        scores = predict_scores(
-            pipeline, features.iloc[val_pos].reset_index(drop=True), problem_type
-        )
-        metrics = compute_metrics(
-            target.iloc[val_pos].to_numpy(),
-            predictions,
-            problem_type=problem_type,
-            y_score=scores,
-        )
-        for name, value in metrics.items():
-            collected.setdefault(name, []).append(float(value))
-
-    summaries: dict[str, MetricSummary] = {}
-    for name, values in collected.items():
-        if not values:  # pragma: no cover - defensive
-            continue
-        summaries[name] = MetricSummary(
-            mean=float(np.mean(values)),
-            std=float(np.std(values)),
-            folds=[float(value) for value in values],
-        )
-    return summaries
-
-
-def evaluate_fitted(
-    pipeline: Any,
-    features: pd.DataFrame,
-    target: pd.Series,
-    *,
-    problem_type: ProblemType,
-) -> dict[str, float]:
-    """Score a fitted pipeline on unseen rows."""
-    predictions = pipeline.predict(features)
-    scores = predict_scores(pipeline, features, problem_type)
-    return compute_metrics(
-        target.to_numpy(), predictions, problem_type=problem_type, y_score=scores
-    )
-
-
-def predict_scores(
-    pipeline: Any, features: pd.DataFrame, problem_type: ProblemType
-) -> np.ndarray | None:
-    """Probabilities for classification (positive class for binary), else None."""
-    if problem_type != "classification":
-        return None
-    if not hasattr(pipeline, "predict_proba"):
-        return None
-    try:
-        probabilities = np.asarray(pipeline.predict_proba(features))
-    except Exception:  # noqa: BLE001 - a model without probabilities is still valid
-        return None
-    if probabilities.ndim == 2 and probabilities.shape[1] == 2:
-        return probabilities[:, 1]
-    return probabilities
-
-
-def latency_ms_per_1k(
-    pipeline: Any,
-    features: pd.DataFrame,
-    *,
-    sample_rows: int = config.LATENCY_SAMPLE_ROWS,
-    repeats: int = config.LATENCY_REPEATS,
-) -> float:
-    """Median prediction latency normalised to 1,000 rows."""
-    if len(features) == 0:
-        return 0.0
-    sample = features.iloc[: min(int(sample_rows), len(features))]
-    if len(sample) < 2:
-        return 0.0
-    import time
-
-    timings: list[float] = []
-    for _ in range(max(1, int(repeats))):
-        started = time.perf_counter()
-        pipeline.predict(sample)
-        timings.append(time.perf_counter() - started)
-    median_seconds = float(np.median(timings))
-    return float(median_seconds * 1000.0 * (1000.0 / len(sample)))
-
-
-# --- Metric families ------------------------------------------------------------
-
-
-def _classification_metrics(
-    truth: np.ndarray, predicted: np.ndarray, y_score: Any | None
-) -> dict[str, float]:
-    labels = np.unique(np.concatenate([truth, predicted]))
-    values: dict[str, float] = {
-        "accuracy": float(accuracy_score(truth, predicted)),
-        "balanced_accuracy": float(balanced_accuracy_score(truth, predicted)),
-        "f1_weighted": float(
-            f1_score(truth, predicted, average="weighted", zero_division=0)
-        ),
-        "f1_macro": float(f1_score(truth, predicted, average="macro", zero_division=0)),
-    }
-    if y_score is not None and len(labels) >= 2:
-        try:
-            if len(labels) == 2:
-                scores = np.asarray(y_score)
-                if scores.ndim == 2:
-                    scores = scores[:, -1]
-                values["roc_auc"] = float(roc_auc_score(truth, scores))
-            else:
-                scores = np.asarray(y_score)
-                if scores.ndim == 2:
-                    values["roc_auc"] = float(
-                        roc_auc_score(
-                            truth,
-                            scores,
-                            multi_class="ovr",
-                            average="weighted",
-                            labels=labels,
-                        )
+        metrics = {
+            "accuracy": float(accuracy_score(y, y_pred)),
+            "balanced_accuracy": float(balanced_accuracy_score(y, y_pred)),
+            "f1_weighted": float(f1_score(y, y_pred, average="weighted", zero_division=0)),
+            "f1_macro": float(f1_score(y, y_pred, average="macro", zero_division=0)),
+        }
+        metrics["f1"] = metrics["f1_weighted"]
+        if hasattr(pipeline, "predict_proba") and y.nunique() > 1:
+            try:
+                proba = pipeline.predict_proba(X)
+                if proba.shape[1] == 2:
+                    metrics["roc_auc"] = float(roc_auc_score(y, proba[:, 1]))
+                else:
+                    metrics["roc_auc"] = float(
+                        roc_auc_score(y, proba, multi_class="ovr", average="weighted", labels=pipeline.classes_)
                     )
-        except ValueError:
-            # ROC AUC is undefined for this fold (e.g. a missing class); omit it.
-            pass
-    return _finite(values)
-
-
-def _regression_metrics(truth: np.ndarray, predicted: np.ndarray) -> dict[str, float]:
-    values: dict[str, float] = {
-        "rmse": float(np.sqrt(mean_squared_error(truth, predicted))),
-        "mae": float(mean_absolute_error(truth, predicted)),
-    }
-    if len(truth) >= 2:
-        values["r2"] = float(r2_score(truth, predicted))
-    return _finite(values)
-
-
-def _finite(values: dict[str, float]) -> dict[str, float]:
+            except (ValueError, AttributeError):
+                pass
+        return metrics
     return {
-        name: float(value)
-        for name, value in values.items()
-        if np.isfinite(value)
+        "r2": float(r2_score(y, y_pred)),
+        "rmse": float(root_mean_squared_error(y, y_pred)),
+        "mae": float(mean_absolute_error(y, y_pred)),
     }
+
+
+def measure_latency_ms_per_1k(pipeline, X_sample: pd.DataFrame, repeats: int = config.LATENCY_REPEATS) -> float:
+    """Median wall-clock of `predict` over `repeats` runs, scaled to 1 000 rows."""
+    if len(X_sample) == 0:
+        return 0.0
+    timings = []
+    for _ in range(max(1, repeats)):
+        t0 = time.perf_counter()
+        pipeline.predict(X_sample)
+        timings.append(time.perf_counter() - t0)
+    return float(np.median(timings) * 1000.0 * (1000.0 / len(X_sample)))
+
+
+def model_size_bytes(pipeline) -> int | None:
+    try:
+        buffer = io.BytesIO()
+        joblib.dump(pipeline, buffer)
+        return buffer.tell()
+    except Exception:  # sizing is informational only
+        return None

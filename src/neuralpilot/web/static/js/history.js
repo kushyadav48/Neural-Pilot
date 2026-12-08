@@ -1,72 +1,57 @@
-/* The rail's run list, fed by the server's run summaries. */
+import { listRuns } from './api.js';
+import { $, escapeHtml, hide, show } from './dom.js';
+import { timeAgo } from './format.js';
 
-import { api } from "./api.js";
-import { $, esc } from "./dom.js";
-import { relativeTime, scoreValue, titleCase } from "./format.js";
-import { state } from "./state.js";
+// The rail only shows this user's runs; the server enforces that, this module just draws them.
+let runsById = new Map();
+let openHandler = null;
 
-let onSelect = null;
+const STATUS = {
+  running: { dot: 'is-running', text: 'Running' },
+  awaiting_clarification: { dot: 'is-wait', text: 'Needs your input' },
+  finalized: { dot: '', text: 'Finished' },
+  failed: { dot: 'is-fail', text: 'Failed' },
+  interrupted: { dot: 'is-muted', text: 'Interrupted' },
+};
 
-export function initHistory({ onSelect: handler }) {
-  onSelect = handler;
-  $("#run-list")?.addEventListener("click", (event) => {
-    const item = event.target.closest("[data-run-id]");
-    if (item && onSelect) onSelect(item.dataset.runId);
-  });
+export function initHistory(onOpen) {
+  openHandler = onOpen;
+  $('runs-list').onclick = (event) => {
+    const row = event.target.closest('.run-item');
+    if (row) openHandler(runsById.get(row.dataset.runId));
+  };
 }
 
 export async function refreshRuns() {
   try {
-    const data = await api.listRuns();
-    state.runs = data.runs || [];
-  } catch {
-    /* keep the last list; the status poll reports server failures */
+    renderRuns(await listRuns());
+    hide('runs-error');
+  } catch (error) {
+    $('runs-error-t').textContent = error.message;
+    show('runs-error');
   }
-  renderRuns();
 }
 
-export function renderRuns() {
-  const list = $("#run-list");
-  const count = $("#run-count");
-  if (!list) return;
-  if (count) count.textContent = String(state.runs.length);
-
-  if (!state.runs.length) {
-    list.innerHTML =
-      '<li class="run-item-empty">No runs yet. Upload a dataset to start one.</li>';
-    return;
-  }
-
-  list.innerHTML = state.runs
-    .map((run) => {
-      const active = run.run_id === state.runId;
-      const status = String(run.status || "unknown");
-      const score =
-        run.composite_score === null || run.composite_score === undefined
-          ? ""
-          : scoreValue(run.composite_score);
-      return `
-        <li>
-          <button class="run-item" type="button" data-run-id="${esc(run.run_id)}"${active ? ' aria-current="true"' : ""}>
-            <span class="run-item-top">
-              <span class="run-dot run-dot-${esc(status)}" aria-hidden="true"></span>
-              <span class="run-item-name">${esc(run.dataset_name || "dataset")}</span>
-            </span>
-            <span class="run-item-meta">
-              <span>${esc(statusLabel(status))}</span>
-              ${score ? `<span>·</span><span>${esc(score)}</span>` : ""}
-              <span>·</span><span>${esc(relativeTime(run.created_at) || "just now")}</span>
-            </span>
-          </button>
-        </li>`;
-    })
-    .join("");
+/** Mark one run as open in the rail (or none, when null). */
+export function setCurrentRun(runId) {
+  document.querySelectorAll('.run-item').forEach((row) => {
+    row.setAttribute('aria-current', String(row.dataset.runId === runId));
+  });
 }
 
-function statusLabel(status) {
-  if (status === "awaiting_clarification") return "waiting";
-  if (status === "finalized") return "finalized";
-  if (status === "failed") return "failed";
-  if (status === "running") return "running";
-  return titleCase(status);
+function renderRuns(runs) {
+  runsById = new Map(runs.map((run) => [run.run_id, run]));
+  $('runs-list').innerHTML = runs.map(rowHtml).join('');
+  $('runs-empty').hidden = runs.length > 0;
+}
+
+function rowHtml(run) {
+  const status = STATUS[run.status] || { dot: '', text: run.status };
+  return `
+    <button class="run-item" type="button" data-run-id="${escapeHtml(run.run_id)}">
+      <span class="st ${status.dot}"></span>
+      <span class="t">${escapeHtml(run.dataset_name)}</span>
+      <span class="sc num"></span>
+      <span class="s">${escapeHtml(status.text)} · ${escapeHtml(timeAgo(run.created_at))}</span>
+    </button>`;
 }

@@ -1,95 +1,42 @@
-/* Formatting rules for measured values, ids, durations and timestamps. */
+import { escapeHtml } from './dom.js';
 
-const METRIC_LABELS = {
-  accuracy: "Accuracy",
-  balanced_accuracy: "Balanced accuracy",
-  f1_weighted: "F1 (weighted)",
-  f1_macro: "F1 (macro)",
-  roc_auc: "ROC AUC",
-  r2: "R²",
-  rmse: "RMSE",
-  mae: "MAE",
-};
+// A holdout score at or above this is almost always the target leaking into
+// the features rather than a genuinely strong model, so the report says so.
+export const SUSPICIOUS_SCORE = 0.99;
 
-const DECISIONS = {
-  accept: "Accept",
-  refine: "Refine",
-  replan: "Replan",
-  stop: "Stop",
-};
-
-export function titleCase(value) {
-  return String(value ?? "")
-    .replaceAll("_", " ")
-    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+/** Never round a near-perfect score up to a flat 1.000 — the extra digits are
+ *  the whole signal that something is wrong. */
+export function metric(value, digits = 3) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '-';
+  return n >= SUSPICIOUS_SCORE ? n.toFixed(5) : n.toFixed(digits);
 }
 
-export function metricLabel(name) {
-  if (!name) return "Primary metric";
-  return METRIC_LABELS[name] || titleCase(name);
+export function seconds(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '-';
+  return n >= 60 ? `${Math.floor(n / 60)}m ${Math.round(n % 60)}s` : `${n.toFixed(1)}s`;
 }
 
-export function metricValue(name, value) {
-  const number = Number(value);
-  if (value === null || value === undefined || Number.isNaN(number)) return "—";
-  return number.toFixed(3);
+/** Drop the ColumnTransformer prefix so the user sees their own column name. */
+export function featureName(name) {
+  return String(name ?? '').replace(/^(numeric|categorical|remainder|text)__/, '');
 }
 
-export function scoreValue(value) {
-  const number = Number(value);
-  if (value === null || value === undefined || Number.isNaN(number)) return "—";
-  return number.toFixed(3);
+/** Escape a log message, then bold any score it quotes. */
+export function formatMessage(text) {
+  return escapeHtml(text).replace(/(score [0-9.]+)/gi, '<b>$1</b>');
 }
 
-export function formatInt(value) {
-  const number = Number(value);
-  if (value === null || value === undefined || Number.isNaN(number)) return "—";
-  return new Intl.NumberFormat().format(Math.round(number));
-}
-
-export function formatPercent(value, digits = 1) {
-  const number = Number(value);
-  if (value === null || value === undefined || Number.isNaN(number)) return "—";
-  return `${number.toFixed(digits)}%`;
-}
-
-export function formatBytes(value) {
-  const number = Number(value);
-  if (value === null || value === undefined || Number.isNaN(number)) return "—";
-  if (number < 1024) return `${number} B`;
-  if (number < 1024 * 1024) return `${(number / 1024).toFixed(1)} KB`;
-  return `${(number / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-export function formatDuration(value) {
-  const number = Number(value);
-  if (value === null || value === undefined || Number.isNaN(number)) return "—";
-  const seconds = Math.max(0, Math.round(number));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  const rest = seconds % 60;
-  if (minutes < 60) return rest ? `${minutes}m ${rest}s` : `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  const minutesRest = minutes % 60;
-  return minutesRest ? `${hours}h ${minutesRest}m` : `${hours}h`;
-}
-
-export function relativeTime(iso) {
-  if (!iso) return "";
-  const timestamp = Date.parse(iso);
-  if (Number.isNaN(timestamp)) return "";
-  const seconds = Math.round((Date.now() - timestamp) / 1000);
-  if (seconds < 45) return "just now";
-  if (seconds < 3600) return `${Math.max(1, Math.round(seconds / 60))}m ago`;
-  if (seconds < 86400) return `${Math.round(seconds / 3600)}h ago`;
-  if (seconds < 7 * 86400) return `${Math.round(seconds / 86400)}d ago`;
-  return new Date(timestamp).toLocaleDateString();
-}
-
-export function decisionLabel(decision) {
-  return DECISIONS[decision] || titleCase(decision || "—");
-}
-
-export function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, Number(value)));
+/** "3 minutes ago" style text for the run list. */
+export function timeAgo(iso, now = Date.now()) {
+  const then = new Date(iso).getTime();
+  if (Number.isNaN(then)) return '';
+  const minutes = Math.max(0, Math.round((now - then) / 60000));
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.round(hours / 24);
+  return days === 1 ? 'yesterday' : `${days} days ago`;
 }

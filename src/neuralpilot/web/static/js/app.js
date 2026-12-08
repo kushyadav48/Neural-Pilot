@@ -1,64 +1,50 @@
-/* Console entry point: configuration, shell, dataset form and history. */
+import { getConfig } from './api.js';
+import { initAuth } from './auth.js';
+import { initHistory, refreshRuns } from './history.js';
+import { renderConfig } from './renderers.js';
+import { initReport } from './report.js';
+import { initRuns, openRun, syncFormLimits } from './runs.js';
+import { initShell } from './shell.js';
+import { initTheme } from './theme.js';
+import { $ } from './dom.js';
 
-import { api } from "./api.js";
-import { $, toast } from "./dom.js";
-import { initDataset } from "./datasets.js";
-import { formatInt } from "./format.js";
-import { initHistory, refreshRuns } from "./history.js";
-import { initRunControls, openRun, resetToNewRun } from "./runs.js";
-import { initShell, showScreen } from "./shell.js";
-import { state } from "./state.js";
-import { initTheme } from "./theme.js";
-
-initTheme();
-
-async function loadConfig() {
-  try {
-    state.config = await api.config();
-  } catch (error) {
-    toast(`The server configuration could not be read: ${error.message}`, "error");
-    return;
-  }
-  const config = state.config;
-  const model = config.model || "Neural Pilot";
-  const chip = $("#model-chip");
-  const name = $("#model-name");
-  if (chip) chip.textContent = model;
-  if (name) name.textContent = model;
-
-  const budget = $("#budget");
-  if (budget && config.budget) {
-    budget.min = String(config.budget.min_s / 60);
-    budget.max = String(config.budget.max_s / 60);
-    budget.step = String(config.budget.step_s / 60);
-    budget.value = String(Math.round(config.budget.default_s / 60));
-  }
-
-  const iterations = $("#iterations");
-  if (iterations && config.iterations) {
-    iterations.min = String(config.iterations.min);
-    iterations.max = String(config.iterations.max);
-    iterations.value = String(config.iterations.default);
-  }
-
-  const limit = $("#dataset-limit");
-  if (limit && config.limits) {
-    limit.textContent = `CSV · up to ${formatInt(config.limits.max_rows)} rows · ${formatInt(config.limits.max_cols)} columns`;
-  }
+/** Both #app and #auth start hidden, so a throw anywhere in the wiring below
+ *  leaves an empty page with nothing to go on. Say what broke instead, in
+ *  styles of its own: whatever failed may well be the stylesheet. */
+function reportStartupFailure(error) {
+  const box = document.createElement('div');
+  box.setAttribute('role', 'alert');
+  box.style.cssText =
+    'margin:16vh auto 0;max-width:34rem;padding:20px 22px;border:1px solid #e0788a;' +
+    'border-radius:10px;background:#181c22;color:#e7eaee;font:15px/1.6 system-ui,sans-serif';
+  box.innerHTML =
+    '<b>The console could not start.</b><br>' +
+    'Reload with <b>Ctrl+Shift+R</b> — this is usually a script left over from an ' +
+    'older version of the page.';
+  const detail = document.createElement('p');
+  detail.style.cssText = 'margin:12px 0 0;color:#8a93a2;font:12px/1.5 ui-monospace,monospace';
+  detail.textContent = String(error?.message || error);
+  box.appendChild(detail);
+  document.body.appendChild(box);
 }
 
-async function boot() {
-  initShell({ onNewRun: () => resetToNewRun() });
-  initDataset();
-  initRunControls();
-  initHistory({ onSelect: (runId) => openRun(runId) });
-  showScreen("new");
-
-  await loadConfig();
-  await refreshRuns();
-
-  const target = new URLSearchParams(window.location.search).get("run");
-  if (target) openRun(target);
+try {
+  initTheme();
+  initShell();
+  initRuns();
+  initReport();
+  initHistory(openRun);
+  initAuth(refreshRuns);
+} catch (error) {
+  reportStartupFailure(error);
+  throw error;
 }
 
-boot();
+getConfig()
+  .then((cfg) => {
+    renderConfig(cfg);
+    syncFormLimits();
+  })
+  .catch(() => {
+    $('env-model').textContent = 'unavailable';
+  });

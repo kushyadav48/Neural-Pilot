@@ -1,14 +1,24 @@
-/* Shared client state. The server remains the source of truth for every run. */
-
 export const state = {
-  config: null,
-  dataset: null,
-  runs: [],
-  runId: null,
-  lastStatus: null,
-  report: null,
-  reportMeta: null,
-  reportFor: null,
-  pollTimer: null,
-  pollToken: 0,
+  config: null, // server settings from /api/config (budget, iterations, split)
+  currentRunId: null,
+  pollHandle: null,
+  seenActivity: 0,
+  lastReport: null,
+  showReportWhenReady: false, // set when a finished run is opened from the list
+  stopRequested: false, // the stop button was pressed; the run winds down on its own
 };
+
+export function resetRunState() {
+  state.currentRunId = null;
+  state.lastReport = null;
+  state.seenActivity = 0;
+  state.showReportWhenReady = false;
+  state.stopRequested = false;
+}
+
+export function stopPolling() {
+  if (state.pollHandle) {
+    clearInterval(state.pollHandle);
+    state.pollHandle = null;
+  }
+}

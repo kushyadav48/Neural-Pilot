@@ -1,192 +1,103 @@
-"""Conditional routing for the orchestration graph.
+"""Routing rules: which node runs next. Pure functions of graph state.
 
-Every router is a pure function of the state: no LLM, no data, no mutation. The
-editor's conditional edges call one of these after each node, which is what
-makes retries (plan → verify), clarification loops and refinement/replanning
-explicit instead of hidden inside a node.
+Every router checks for a recorded node error first, so any failure goes
+to the `fail` node, which persists the run. The routers never call an LLM
+and never touch data; they only read fields the nodes have written.
 
-The first thing every router checks is a failure. `graph.build` turns an
-unexpected exception in a node into ``{"error", "failed_node"}``, so a router
-sends any state carrying one to ``fail``. A stop request (cancellation, budget,
-iteration cap) finalizes the best completed attempt when there is one and fails
-the run when there is not.
+    understand ─┬─> clarify ─┬─> prepare -> retrieve_knowledge -> start_iteration
+                │            └─> clarify (invalid answer, re-ask)
+                └─> prepare
+    start_iteration ─┬─> plan -> resolve_plan ─┬─> execute -> reflect -> decide
+                     └─> finalize | fail       ├─> plan (retry)
+                                               └─> finalize | fail
+    decide ─┬─> start_iteration (refine / replan)
+            └─> finalize -> persist -> END
+    fail -> END
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from typing import Callable, Literal
 
 from .. import config
 
-__all__ = [
-    "after_clarify",
-    "after_decide",
-    "after_evaluate",
-    "after_execute",
-    "after_extract_metadata",
-    "after_finalize",
-    "after_plan",
-    "after_persist",
-    "after_prepare",
-    "after_receive_inputs",
-    "after_record",
-    "after_reflect",
-    "after_retrieve_knowledge",
-    "after_score",
-    "after_start_iteration",
-    "after_understand",
-    "after_verify_plan",
-    "recursion_limit",
-]
+FAIL = "fail"
 
 
-def _failed(state: Mapping[str, Any]) -> bool:
-    return bool(state.get("error")) or state.get("status") == "failed"
+def _failed(state: dict) -> bool:
+    return bool(state.get("error"))
 
 
-def _stopped(state: Mapping[str, Any]) -> bool:
-    return bool(state.get("cancelled")) or bool(state.get("stop_requested"))
+def after(next_node: str) -> Callable[[dict], str]:
+    """Router for a fixed edge that still diverts to `fail` on error."""
+
+    def route(state: dict) -> str:
+        return FAIL if _failed(state) else next_node
+
+    route.__name__ = f"route_to_{next_node}"
+    return route
 
 
-def _stop_route(state: Mapping[str, Any]) -> str:
-    """Finalize when a completed attempt exists, otherwise fail."""
-    return "finalize" if state.get("best") is not None else "fail"
-
-
-def _ok(state: Mapping[str, Any], next_node: str) -> str:
+def after_understand(state: dict) -> Literal["clarify", "prepare", "fail"]:
     if _failed(state):
-        return "fail"
-    if _stopped(state):
-        return _stop_route(state)
-    return next_node
-
-
-def after_receive_inputs(state: Mapping[str, Any]) -> str:
-    return _ok(state, "extract_metadata")
-
-
-def after_extract_metadata(state: Mapping[str, Any]) -> str:
-    return _ok(state, "understand")
-
-
-def after_understand(state: Mapping[str, Any]) -> str:
-    if _failed(state):
-        return "fail"
-    if _stopped(state):
-        return _stop_route(state)
-    if state.get("status") == "awaiting_clarification":
+        return FAIL
+    if state.get("clarification_question"):
         return "clarify"
     return "prepare"
 
 
-def after_clarify(state: Mapping[str, Any]) -> str:
-    if _failed(state) or state.get("clarification_failed"):
-        return "fail"
-    if _stopped(state):
-        return _stop_route(state)
-    if state.get("status") == "awaiting_clarification":
+def after_clarify(state: dict) -> Literal["clarify", "prepare", "fail"]:
+    """An answer that is not a column is asked again, a bounded number of times."""
+    if _failed(state):
+        return FAIL
+    if state.get("clarification_question"):
+        if state.get("clarification_rounds", 0) >= config.MAX_CLARIFICATION_ROUNDS:
+            return FAIL
         return "clarify"
     return "prepare"
 
 
-def after_prepare(state: Mapping[str, Any]) -> str:
-    return _ok(state, "retrieve_knowledge")
+def _stop_with_best(state: dict) -> Literal["finalize", "fail"]:
+    """A forced stop keeps the best attempt if there is one."""
+    return "finalize" if state.get("best") is not None else FAIL
 
 
-def after_retrieve_knowledge(state: Mapping[str, Any]) -> str:
-    return _ok(state, "start_iteration")
-
-
-def after_start_iteration(state: Mapping[str, Any]) -> str:
+def after_start_iteration(state: dict) -> Literal["plan", "finalize", "fail"]:
     if _failed(state):
-        return "fail"
-    if _stopped(state):
-        return _stop_route(state)
+        return FAIL
+    decision = state.get("decision")
+    if decision is not None and decision.forced and decision.decision == "stop":
+        return _stop_with_best(state)
     return "plan"
 
 
-def after_plan(state: Mapping[str, Any]) -> str:
-    return "fail" if _failed(state) else "verify_plan"
-
-
-def after_verify_plan(state: Mapping[str, Any]) -> str:
-    """Execute a verified plan, retry planning, or stop when retries run out."""
+def after_resolve_plan(state: dict) -> Literal["execute", "plan", "finalize", "fail"]:
     if _failed(state):
-        return "fail"
-    if _stopped(state):
-        return _stop_route(state)
+        return FAIL
     if state.get("plan") is not None:
         return "execute"
-    if state.get("plan_source") == "deterministic_fallback":
-        # The fallback itself did not verify: there is nothing left to try.
-        return _stop_route(state)
-    # Retries are counted by the plan node; when they run out it builds the
-    # deterministic fallback on the next visit, and this router sees it as the
-    # fallback source above.
+    decision = state.get("decision")
+    if decision is not None and decision.forced and decision.decision == "stop":
+        return _stop_with_best(state)  # every registry configuration was tried
+    if state.get("plan_attempt", 0) >= config.MAX_PLAN_ATTEMPTS:
+        return FAIL  # the node records why; this is a safety net
     return "plan"
 
 
-def after_execute(state: Mapping[str, Any]) -> str:
+def after_decide(state: dict) -> Literal["start_iteration", "finalize", "fail"]:
     if _failed(state):
-        return "fail"
-    if _stopped(state):
-        return _stop_route(state)
-    if state.get("execution_failure"):
-        if int(state.get("plan_attempt") or 0) < config.MAX_PLAN_ATTEMPTS:
-            return "plan"
-        return _stop_route(state)
-    if state.get("last_attempt_result") is None:
-        return "fail"
-    return "evaluate"
-
-
-def after_evaluate(state: Mapping[str, Any]) -> str:
-    return "fail" if _failed(state) else "score"
-
-
-def after_score(state: Mapping[str, Any]) -> str:
-    return "fail" if _failed(state) else "record"
-
-
-def after_record(state: Mapping[str, Any]) -> str:
-    return "fail" if _failed(state) else "reflect"
-
-
-def after_reflect(state: Mapping[str, Any]) -> str:
-    if _failed(state):
-        return "fail"
-    if _stopped(state):
-        return _stop_route(state)
-    return "decide"
-
-
-def after_decide(state: Mapping[str, Any]) -> str:
-    """Continue with another iteration, or finalize the best attempt."""
-    if _failed(state):
-        return "fail"
-    decision = state.get("decision")
-    if decision is None:
-        return "fail"
-    if _stopped(state) or decision.decision in ("accept", "stop"):
-        return _stop_route(state)
+        return FAIL
+    decision = state["decision"]
+    if decision.decision in ("accept", "stop"):
+        return "finalize"
     return "start_iteration"
 
 
-def after_finalize(state: Mapping[str, Any]) -> str:
-    return "fail" if _failed(state) or not state.get("final_report") else "persist"
-
-
-def after_persist(state: Mapping[str, Any]) -> str:
-    return "fail" if _failed(state) else "end"
-
-
-def recursion_limit(max_iterations: int | None = None) -> int:
-    """A hard upper bound on graph steps, so a routing bug cannot loop forever.
-
-    Each iteration runs ten nodes, and a plan retry adds two more per attempt.
-    The bound covers every iteration plus setup, finalization and slack.
-    """
-    iterations = max(1, int(max_iterations or config.MAX_ITERATIONS))
-    per_iteration = 10 + 2 * config.MAX_PLAN_ATTEMPTS
-    return 16 + iterations * per_iteration
+def recursion_limit(max_iterations: int) -> int:
+    """Upper bound on graph steps for one run, so a routing bug cannot loop
+    forever. Per iteration: start, (plan, resolve) x MAX_PLAN_ATTEMPTS,
+    execute, reflect, decide. Plus understanding/clarification up front and
+    finalize/persist (or fail) at the end."""
+    per_iteration = 4 + 2 * config.MAX_PLAN_ATTEMPTS
+    setup = 4 + config.MAX_CLARIFICATION_ROUNDS
+    return setup + per_iteration * max(max_iterations, 1) + 4

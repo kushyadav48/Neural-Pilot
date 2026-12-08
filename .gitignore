@@ -20,10 +20,6 @@ wheels/
 .env
 .claude
 
-# Tooling caches
-.pytest_cache/
-.ruff_cache/
-
 # Editors
 .vscode/
 

@@ -1,86 +1,87 @@
-/* Fetch wrappers for the Neural Pilot API. One error type for every failure. */
+// A 401 means the session is missing or expired. Announce it once so the page
+// can show the sign-in form, and still throw so the caller can show its own message.
+export const SIGNED_OUT_EVENT = 'np:signed-out';
 
-const BASE = "/api";
-
-export class ApiError extends Error {
-  constructor(message, { code = null, details = null, status = 0 } = {}) {
-    super(message);
-    this.name = "ApiError";
-    this.code = code;
-    this.details = details;
-    this.status = status;
+async function parseJsonResponse(response, fallbackMessage) {
+  const data = await response.json();
+  if (response.status === 401) {
+    window.dispatchEvent(new Event(SIGNED_OUT_EVENT));
   }
-}
-
-async function request(path, { method = "GET", body, headers = {} } = {}) {
-  let response;
-  try {
-    response = await fetch(`${BASE}${path}`, {
-      method,
-      headers:
-        body && !(body instanceof FormData)
-          ? { "content-type": "application/json", ...headers }
-          : headers,
-      body:
-        body instanceof FormData || body === undefined
-          ? body
-          : JSON.stringify(body),
-    });
-  } catch (cause) {
-    throw new ApiError("Could not reach the Neural Pilot server.", {
-      code: "network_error",
-    });
-  }
-
-  const text = await response.text();
-  let payload = null;
-  if (text) {
-    try {
-      payload = JSON.parse(text);
-    } catch {
-      payload = null;
-    }
-  }
-
   if (!response.ok) {
-    const error = payload && payload.error ? payload.error : {};
-    let message = error.message;
-    if (!message && payload && typeof payload.detail === "string") message = payload.detail;
-    if (!message && Array.isArray(payload && payload.detail)) {
-      message = payload.detail.map((item) => item.msg).join("; ");
-    }
-    throw new ApiError(message || `Request failed (${response.status}).`, {
-      code: error.code || "request_failed",
-      details: error.details || null,
-      status: response.status,
-    });
+    throw Error(data.detail || fallbackMessage);
   }
-
-  return payload;
+  return data;
 }
 
-export const api = {
-  config: () => request("/config"),
-  uploadDataset: (file) => {
-    const form = new FormData();
-    form.append("file", file);
-    return request("/datasets", { method: "POST", body: form });
-  },
-  getDataset: (id) => request(`/datasets/${encodeURIComponent(id)}`),
-  listRuns: () => request("/runs"),
-  createRun: (payload) => request("/runs", { method: "POST", body: payload }),
-  getRun: (id) => request(`/runs/${encodeURIComponent(id)}`),
-  getProgress: (id) => request(`/runs/${encodeURIComponent(id)}/progress`),
-  getActivity: (id) => request(`/runs/${encodeURIComponent(id)}/activity`),
-  getReport: (id) => request(`/runs/${encodeURIComponent(id)}/report`),
-  clarify: (id, answer) =>
-    request(`/runs/${encodeURIComponent(id)}/clarify`, {
-      method: "POST",
-      body: { answer },
-    }),
-  cancel: (id) =>
-    request(`/runs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
-  retry: (id) =>
-    request(`/runs/${encodeURIComponent(id)}/retry`, { method: "POST" }),
-  modelUrl: (id) => `${BASE}/runs/${encodeURIComponent(id)}/model`,
-};
+function formOf(fields) {
+  const body = new FormData();
+  for (const [key, value] of Object.entries(fields)) {
+    body.append(key, value);
+  }
+  return body;
+}
+
+export async function getSession() {
+  const response = await fetch('/api/auth/me');
+  return parseJsonResponse(response, 'Not signed in');
+}
+
+export async function logIn(email, password) {
+  const response = await fetch('/api/auth/login', { method: 'POST', body: formOf({ email, password }) });
+  return parseJsonResponse(response, 'Could not log in');
+}
+
+export async function signUp(email, password) {
+  const response = await fetch('/api/auth/signup', { method: 'POST', body: formOf({ email, password }) });
+  return parseJsonResponse(response, 'Could not create account');
+}
+
+export async function logOut() {
+  const response = await fetch('/api/auth/logout', { method: 'POST' });
+  return parseJsonResponse(response, 'Could not log out');
+}
+
+export async function listRuns() {
+  const response = await fetch('/api/runs');
+  return parseJsonResponse(response, 'Could not load your runs');
+}
+
+export async function createRun(file, goal, budgetMin, maxIterations) {
+  const body = new FormData();
+  body.append('file', file);
+  body.append('goal', goal);
+  body.append('budget_min', String(budgetMin));
+  body.append('max_iterations', String(maxIterations));
+
+  const response = await fetch('/api/runs', { method: 'POST', body });
+  return parseJsonResponse(response, 'Failed to start run');
+}
+
+export async function getRun(runId) {
+  const response = await fetch(`/api/runs/${runId}`);
+  return parseJsonResponse(response, 'Could not load run');
+}
+
+export async function submitClarification(runId, answer) {
+  const body = new FormData();
+  body.append('answer', answer);
+
+  const response = await fetch(`/api/runs/${runId}/clarify`, { method: 'POST', body });
+  return parseJsonResponse(response, 'Could not submit clarification');
+}
+
+export async function cancelRun(runId) {
+  const response = await fetch(`/api/runs/${runId}/cancel`, { method: 'POST' });
+  return parseJsonResponse(response, 'Could not stop the run');
+}
+
+/** Start a new run from the same dataset and goal. Returns the new run. */
+export async function retryRun(runId) {
+  const response = await fetch(`/api/runs/${runId}/retry`, { method: 'POST' });
+  return parseJsonResponse(response, 'Could not retry the run');
+}
+
+export async function getConfig() {
+  const response = await fetch('/api/config');
+  return parseJsonResponse(response, 'Could not load configuration');
+}

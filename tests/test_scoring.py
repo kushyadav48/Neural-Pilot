@@ -1,109 +1,130 @@
-"""Scoring: composite formula, normalization and the interpretability lookup."""
-
-from __future__ import annotations
-
 import pytest
 
-from neuralpilot import config, scoring
-from neuralpilot.errors import UnsupportedComponentError
 from neuralpilot.schemas import ConstraintWeights
+from neuralpilot.scoring import compute_validation, should_generate_shap
 
 
-def test_composite_score_uses_the_default_weights():
-    breakdown = scoring.composite_score(
-        primary_metric="f1_weighted",
-        primary_value=0.8,
+def test_classification_composite_score():
+    report = compute_validation(
+        raw_metrics={"accuracy": 0.9, "f1": 0.88},
+        latency_ms_per_1k=50.0,
+        model_family="XGBoost",
+        problem_type="classification",
+        weights=ConstraintWeights(accuracy=0.7, latency=0.15, interpretability=0.15),
+        per_block_diagnostics=[],
+    )
+    assert report.accuracy_norm == pytest.approx(0.88)
+    assert report.latency_norm == pytest.approx(0.5)
+    assert report.interp_norm == pytest.approx(0.4)  # xgboost
+    expected = 0.7 * 0.88 + 0.15 * (1 - 0.5) + 0.15 * 0.4
+    assert report.composite_score == pytest.approx(expected)
+
+
+def test_regression_uses_r2_clipped():
+    report = compute_validation(
+        raw_metrics={"r2": -0.5, "rmse": 3.0},
         latency_ms_per_1k=50.0,
         model_family="LinearModel",
+        problem_type="regression",
+        weights=ConstraintWeights(),
+        per_block_diagnostics=[],
     )
-
-    reference = config.LATENCY_REFERENCE_MS_PER_1K
-    assert breakdown.accuracy_norm == pytest.approx(0.8)
-    assert breakdown.latency_norm == pytest.approx(50.0 / reference)
-    assert breakdown.interp_norm == pytest.approx(1.0)
-    assert breakdown.composite_score == pytest.approx(
-        0.7 * 0.8 + 0.15 * (1.0 - 50.0 / reference) + 0.15 * 1.0
-    )
+    assert report.accuracy_norm == 0.0  # clipped from -0.5
+    assert report.interp_norm == pytest.approx(1.0)  # linear
 
 
-def test_supplied_weights_are_normalized():
-    breakdown = scoring.composite_score(
-        primary_metric="accuracy",
-        primary_value=0.9,
+def test_zero_latency_is_safe():
+    report = compute_validation(
+        raw_metrics={"accuracy": 0.5},
         latency_ms_per_1k=0.0,
-        model_family="LinearModel",
-        weights={"accuracy": 2.0, "latency": 1.0, "interpretability": 1.0},
-    )
-
-    assert breakdown.weights == ConstraintWeights(
-        accuracy=0.5, latency=0.25, interpretability=0.25
-    )
-    assert breakdown.composite_score == pytest.approx(0.5 * 0.9 + 0.25 * 1.0 + 0.25 * 1.0)
-
-
-def test_latency_above_the_reference_makes_the_latency_term_negative():
-    reference = config.LATENCY_REFERENCE_MS_PER_1K
-    breakdown = scoring.composite_score(
-        primary_metric="accuracy",
-        primary_value=1.0,
-        latency_ms_per_1k=3.0 * reference,
-        model_family="LinearModel",
-    )
-
-    assert breakdown.latency_norm == pytest.approx(3.0)
-    assert breakdown.composite_score == pytest.approx(0.7 + 0.15 * (1.0 - 3.0) + 0.15)
-
-
-def test_regression_metrics_are_normalized():
-    assert scoring.accuracy_norm("r2", 1.0) == pytest.approx(1.0)
-    assert scoring.accuracy_norm("r2", -0.5) == 0.0
-    assert scoring.accuracy_norm("rmse", 1.0) == pytest.approx(0.5)
-    assert scoring.accuracy_norm("mae", 0.0) == pytest.approx(1.0)
-
-
-def test_accuracy_is_clipped_to_zero_and_one():
-    assert scoring.accuracy_norm("accuracy", 1.4) == 1.0
-    assert scoring.accuracy_norm("f1_macro", -0.2) == 0.0
-
-
-def test_unknown_primary_metric_is_rejected():
-    with pytest.raises(ValueError, match="unknown primary metric"):
-        scoring.accuracy_norm("lift", 0.9)
-
-
-def test_latency_is_measured_against_the_fixed_reference():
-    reference = config.LATENCY_REFERENCE_MS_PER_1K
-
-    assert scoring.latency_norm(reference / 2.0) == pytest.approx(0.5)
-    assert scoring.latency_norm(2.0 * reference) == pytest.approx(2.0)
-
-
-def test_interpretability_comes_from_the_registry_classes():
-    assert scoring.interpretability_class("LinearModel") == "linear"
-    assert scoring.interpretability_norm("LinearModel") == 1.0
-    assert scoring.interpretability_norm("DecisionTree") == 1.0
-    assert scoring.interpretability_norm("RandomForest") == pytest.approx(0.6)
-    assert scoring.interpretability_norm("GradientBoosting") == pytest.approx(0.6)
-    assert scoring.interpretability_norm("XGBoost") == pytest.approx(0.4)
-    assert scoring.interpretability_norm("CatBoost") == pytest.approx(0.4)
-
-    with pytest.raises(UnsupportedComponentError):
-        scoring.interpretability_norm("MysteryNet")
-
-
-def test_the_same_attempt_scores_the_same_way():
-    first = scoring.composite_score(
-        primary_metric="f1_weighted",
-        primary_value=0.77,
-        latency_ms_per_1k=13.0,
         model_family="RandomForest",
+        problem_type="classification",
+        weights=ConstraintWeights(),
+        per_block_diagnostics=[],
     )
-    second = scoring.composite_score(
-        primary_metric="f1_weighted",
-        primary_value=0.77,
-        latency_ms_per_1k=13.0,
-        model_family="RandomForest",
-    )
+    assert report.latency_norm == 0.0
 
-    assert first == second
-    assert first.to_dict()["composite_score"] == first.composite_score
+
+def test_unknown_model_family_uses_default_interp():
+    report = compute_validation(
+        raw_metrics={"accuracy": 0.5},
+        latency_ms_per_1k=100.0,
+        model_family="NotReal",
+        problem_type="classification",
+        weights=ConstraintWeights(),
+        per_block_diagnostics=[],
+    )
+    assert report.interp_norm == 0.5
+
+
+def test_weights_are_normalized():
+    report = compute_validation(
+        raw_metrics={"accuracy": 1.0},
+        latency_ms_per_1k=0.0,
+        model_family="DecisionTree",
+        problem_type="classification",
+        weights=ConstraintWeights(accuracy=7, latency=1.5, interpretability=1.5),
+        per_block_diagnostics=[],
+    )
+    # accuracy_norm=1, latency_norm=0 -> (1-0)=1, interp_norm=1 (tree)
+    # composite should equal 1.0 regardless of un-normalized weight scale
+    assert report.composite_score == pytest.approx(1.0)
+
+
+def test_same_attempt_scores_identically_in_any_iteration():
+    # Audit G6: iteration 1 used to get latency_norm=1.0 purely because it
+    # set the rolling maximum. Absolute latency makes the score a function
+    # of the attempt alone.
+    kwargs = dict(
+        raw_metrics={"accuracy": 0.9, "f1": 0.88},
+        latency_ms_per_1k=40.0,
+        model_family="RandomForest",
+        problem_type="classification",
+        weights=ConstraintWeights(),
+        per_block_diagnostics=[],
+    )
+    first = compute_validation(**kwargs)
+    later = compute_validation(**kwargs)
+    assert first.composite_score == later.composite_score
+    assert first.latency_norm == pytest.approx(0.4)
+
+
+def test_latency_above_reference_is_capped():
+    report = compute_validation(
+        raw_metrics={"accuracy": 0.5},
+        latency_ms_per_1k=10_000.0,
+        model_family="RandomForest",
+        problem_type="classification",
+        weights=ConstraintWeights(),
+        per_block_diagnostics=[],
+    )
+    assert report.latency_norm == 1.0
+
+
+def test_primary_metric_drives_accuracy_norm():
+    report = compute_validation(
+        raw_metrics={"accuracy": 0.95, "f1": 0.9, "f1_macro": 0.6},
+        latency_ms_per_1k=0.0,
+        model_family="RandomForest",
+        problem_type="classification",
+        weights=ConstraintWeights(),
+        per_block_diagnostics=[],
+        primary_metric="f1_macro",
+    )
+    assert report.accuracy_norm == pytest.approx(0.6)
+    assert report.primary_metric == "f1_macro"
+
+
+def test_should_generate_shap_explicit_request():
+    weights = ConstraintWeights(accuracy=0.4, latency=0.1, interpretability=0.5)
+    assert should_generate_shap(weights, weight_confidence=0.9)
+
+
+def test_should_generate_shap_default_weights_false():
+    weights = ConstraintWeights()  # defaults
+    assert not should_generate_shap(weights, weight_confidence=0.9)
+
+
+def test_should_generate_shap_low_confidence_false():
+    weights = ConstraintWeights(accuracy=0.4, latency=0.1, interpretability=0.5)
+    assert not should_generate_shap(weights, weight_confidence=0.5)

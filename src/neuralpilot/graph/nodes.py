@@ -1,1342 +1,758 @@
-"""One function per workflow step, wrapped by `graph.build` into graph nodes.
+"""Graph nodes. Each one wraps existing business logic and returns only the
+state fields it changes.
 
-Every node is a pure-ish transition over `NPState`: it reads the checkpointed
-state, may call one agent or the deterministic engine, and returns only the
-fields it changed. Appended lists (attempts, scores, agent decisions, recorded
-failures) use reducers, so history survives a resume.
+LLM nodes: `understand`, `plan`, `reflect`. Everything else, including
+`decide`, is deterministic (Phase 9: the routing rules are in `graph/decision.py`). The `clarify` node pauses the graph with `interrupt()`; on
+resume LangGraph re-runs it from the top, so nothing before the
+`interrupt()` call may have side effects.
 
-The nodes are written as `(state, context)` functions rather than methods so
-tests can call one in isolation, and `graph.build` binds a `RunContext` to each
-of them.
+Within an iteration, `resolve_plan` turns the planner's plan into registry
+components and builds the challengers; `execute` measures every candidate
+and keeps the best. The planner's plan is the one that is reflected on.
 
-Nothing here writes or executes code: the only way a plan runs is
-`context.executor`, which defaults to `engine.runner.run_plan` and receives the
-verified, registry-resolved plan.
+Errors are not caught here: `build.py` wraps every node so an exception is
+recorded in state and routed to `fail`.
 """
 
 from __future__ import annotations
 
-import json
 import logging
-import os
-import shutil
 import time
-from pathlib import Path
-from typing import Any, cast
+from dataclasses import asdict
 
+from langgraph.runtime import Runtime
 from langgraph.types import interrupt
+from pydantic import ValidationError
 
-from .. import config
-from ..agents.decision_agent import decide as decide_agent
+from .. import config, reporting
 from ..agents.planning_agent import generate_plan
-from ..agents.reflection_agent import reflect as reflect_agent
-from ..agents.requirement_agent import understand_requirement
-from ..engine.dataset_metadata import build_dataset_metadata
-from ..engine.runner import ExecutionConfig
-from ..errors import DatasetLoadError, ExecutionError, InvalidTargetError
-from ..memory.store import ExperimentRecord
-from ..meta_features import extract_meta_features
-from ..repository import retrieve_similar_experiments
+from ..agents.reflection_agent import reflect as reflection_agent
+from ..agents.requirement_agent import (
+    InvalidClarification,
+    apply_clarification_answer,
+    match_column,
+    needs_clarification,
+    understand_requirement,
+)
+from ..candidates import WarmStart, build_candidates
+from ..engine import AttemptBudget, plan_signature, run_attempt
+from ..engine.explainability import shap_summary
+from ..engine.model_factory import device_label, resolve_gpu
+from ..engine.runner import AttemptOutcome, holdout_evaluate
+from ..meta_features import DatasetMetaFeatures, extract_meta_features
+from ..plan_resolution import PlanProfile, PlanRejection, resolve
+from ..knowledge.retrieve import check_citations, query_for, retrieve
+from ..knowledge.sources import registry_component_names
+from ..repository import SimilarExperiment
+from ..reflection_guard import usable_suggestions
 from ..schemas import (
     AttemptSummary,
     BestAttempt,
+    CandidatePlan,
+    DecisionOutput,
     IterationLog,
+    PlanSpec,
     RequirementSpec,
-    SplitSpec,
+    ValidationReport,
 )
-from ..validation.report import build_report
-from ..verification import verify_plan as check_plan
-from . import plans as plan_helpers
+from ..scoring import compute_validation
+from ..selection import is_better, next_untried_plan, plan_summary
+from ..validation import evaluate_attempt, requires_glass_box
+from ..verification import verify_plan
+from . import resources
 from .context import RunContext
-from .decision import guard_decision
-from .plans import categorical_cardinality, deterministic_plan, plan_signature, plan_summary
-from .report import build_final_report
-from .state import NPState, StopReason, plan_reset
-
-__all__ = [
-    "CLARIFY_CANCEL",
-    "apply_clarification",
-    "clarify",
-    "decide",
-    "evaluate",
-    "execute",
-    "extract_metadata",
-    "fail",
-    "finalize",
-    "persist",
-    "plan",
-    "prepare",
-    "receive_inputs",
-    "record",
-    "reflect",
-    "retrieve_knowledge",
-    "score",
-    "start_iteration",
-    "understand",
-    "verify_plan",
-]
+from .decision import decide_route
+from .state import NPState, plan_reset
 
 logger = logging.getLogger(__name__)
 
-# Resuming a paused run with this answer means "the user cancelled".
-CLARIFY_CANCEL = "__neuralpilot_cancel__"
-_QUESTION_COLUMNS = 8
+
+# --- helpers -----------------------------------------------------------------
 
 
-# --- Setup ------------------------------------------------------------------------
+def budget_left_s(state: NPState) -> float:
+    started = state.get("budget_started_at")
+    if started is None:
+        return state["budget_s"]
+    return state["budget_s"] - (time.time() - started)
 
 
-def receive_inputs(state: NPState, ctx: RunContext) -> dict:
-    """Step 1: accept the uploaded dataset path and the user's objective."""
-    path = Path(str(state.get("dataset_path") or ""))
-    if not path.is_file():
-        raise DatasetLoadError(
-            "the uploaded dataset could not be found", details={"path": str(path)}
-        )
-    stop = _stop(state, ctx, "cancelled")
-    if stop is not None:
-        return stop
-    return {
-        "dataset_path": str(path.resolve()),
-        "dataset_name": state.get("dataset_name") or path.name,
-        "status": "running",
-    }
+def forced_stop(state: NPState, rationale: str) -> dict:
+    """Stop now and keep the best attempt; without one, the run fails."""
+    update: dict = {"decision": DecisionOutput(decision="stop", rationale=rationale, forced=True)}
+    if state.get("best") is None:
+        update["error"] = f"{rationale} No attempt completed, so there is no model to keep."
+    return update
 
 
-def extract_metadata(state: NPState, ctx: RunContext) -> dict:
-    """Step 2: parse the dataset and extract its agent-facing metadata."""
-    loaded = ctx.resources.dataset(
-        state["dataset_path"], fingerprint=state.get("dataset_fingerprint")
-    )
-    metadata = build_dataset_metadata(loaded, objective=state.get("user_goal") or "")
-    meta = extract_meta_features(loaded.frame).to_dict()
-    quality = metadata.quality.model_dump(mode="json")
-    drops = _leakage_drops(quality)
-    return {
-        "dataset_fingerprint": loaded.fingerprint,
-        "dataset_name": loaded.name,
-        "load_report": {
-            "encoding": loaded.encoding,
-            "delimiter": loaded.delimiter,
-            "n_rows": loaded.n_rows,
-            "n_cols": loaded.n_cols,
-            "warnings": list(loaded.warnings),
-            "assumptions": list(loaded.assumptions),
-        },
-        "data_summary": {
-            "n_rows": loaded.n_rows,
-            "n_cols": loaded.n_cols,
-            "missing_pct": float(meta.get("missing_pct") or 0.0),
-            "categorical_ratio": float(meta.get("categorical_ratio") or 0.0),
-            "duplicate_rows": int(quality.get("n_duplicate_rows") or 0),
-            "quality_warnings": list(metadata.warnings),
-        },
-        "data_notes": _unique([*loaded.assumptions, *loaded.warnings, *metadata.warnings]),
-        "data_quality": quality,
-        "meta_features": meta,
-        "drop_columns": drops,
-        "status": "running",
-    }
+def _meta_features(state: NPState) -> DatasetMetaFeatures:
+    return DatasetMetaFeatures(**state["meta_features"])
 
 
-# --- Requirement understanding and clarification -----------------------------------
-
-
-def understand(state: NPState, ctx: RunContext) -> dict:
-    """Step 3: the Requirement Understanding Agent names the target and task."""
-    stop = _stop(state, ctx, "cancelled")
-    if stop is not None:
-        return stop
-    assessment = understand_requirement(
-        state.get("user_goal") or "",
-        state.get("meta_features") or {},
-        llm=ctx.llm,
-        metadata={"run_id": state.get("run_id")},
-    )
-    spec = assessment.spec
-    updates: dict[str, Any] = {
-        "requirement": spec,
-        "agent_decisions": [
-            {
-                "agent": "requirement",
-                "iteration": 0,
-                "outcome": "understood",
-                "detail": (
-                    f"target={spec.target_column} task={spec.problem_type} "
-                    f"confidence={spec.target_confidence:.2f}"
-                ),
-            }
-        ],
-    }
-    question = assessment.clarifying_question
-    if question and spec.target_confidence < config.TARGET_CONFIDENCE_THRESHOLD:
-        updates.update(
-            {
-                "clarification_question": question,
-                "clarification_resolved": False,
-                "status": "awaiting_clarification",
-            }
-        )
-    else:
-        updates.update(
-            {
-                "clarification_question": None,
-                "clarification_resolved": True,
-                "status": "running",
-            }
-        )
-    return updates
-
-
-def clarify(state: NPState, ctx: RunContext) -> dict:
-    """Steps 4-5: pause for the one clarification the run may ask.
-
-    `interrupt` stores the question in the checkpoint and stops the graph. The
-    run resumes with `apply_clarification`, which calls the compiled graph with
-    ``Command(resume=answer)``; the node re-runs and `interrupt` returns that
-    answer. A cancelled answer resumes the run in its cancelled state instead.
-    """
-    question = state.get("clarification_question") or "Which column should be predicted?"
-    payload = {
-        "run_id": state.get("run_id"),
-        "question": question,
-        "round": int(state.get("clarification_rounds") or 0) + 1,
-        "max_rounds": config.MAX_CLARIFICATION_ROUNDS,
-        "columns": _column_names(state),
-    }
-    answer = interrupt(payload)
-    if isinstance(answer, dict) and answer.get("cancel"):
-        return _stop(state, ctx, "cancelled") or {"cancelled": True}
-    if str(answer).strip() == CLARIFY_CANCEL:
-        return _stop(state, ctx, "cancelled") or {"cancelled": True}
-    return apply_clarification(state, str(answer))
-
-
-def apply_clarification(state: NPState, answer: str) -> dict:
-    """Turn the user's answer into a checked requirement, or re-ask.
-
-    Pure function of the state and the answer: it is used by the `clarify` node
-    and can be tested without a graph. An answer that names no dataset column
-    re-asks while ``MAX_CLARIFICATION_ROUNDS`` allows it and then fails with an
-    actionable message, so a run never plans against a guessed target.
-    """
-    requirement = state.get("requirement")
-    if requirement is None:  # pragma: no cover - only reachable after a corrupt checkpoint
-        raise ExecutionError("a clarification arrived before the requirement was understood")
-    names = _column_names(state)
-    column = _match_column(answer, names)
-    rounds = int(state.get("clarification_rounds") or 0) + 1
-
-    if column is None:
-        message = (
-            f"the answer '{_trim(answer)}' does not name a column in the dataset"
-        )
-        if rounds >= config.MAX_CLARIFICATION_ROUNDS:
-            return {
-                "clarification_rounds": rounds,
-                "clarification_answer": answer,
-                "clarification_failed": message,
-                "clarification_question": state.get("clarification_question"),
-                "status": "failed",
-                "error": message,
-                "failed_node": "clarify",
-                "execution_errors": [
-                    {
-                        "node": "clarify",
-                        "iteration": 0,
-                        "kind": "clarification",
-                        "error": message,
-                    }
-                ],
-            }
-        return {
-            "clarification_rounds": rounds,
-            "clarification_answer": answer,
-            "clarification_question": _ask_again(names),
-            "clarification_resolved": False,
-            "status": "awaiting_clarification",
-        }
-
-    updated = _requirement_with_target(requirement, column, state.get("meta_features") or {})
-    return {
-        "clarification_rounds": rounds,
-        "clarification_answer": answer,
-        "clarification_question": None,
-        "clarification_resolved": True,
-        "requirement": updated,
-        "status": "running",
-        "agent_decisions": [
-            {
-                "agent": "requirement",
-                "iteration": 0,
-                "outcome": "clarified",
-                "detail": f"the user confirmed target={column}",
-            }
-        ],
-    }
-
-
-# --- Preparation and knowledge ------------------------------------------------------
-
-
-def prepare(state: NPState, ctx: RunContext) -> dict:
-    """Deterministic data preparation between clarification and planning."""
-    stop = _stop(state, ctx, "cancelled")
-    if stop is not None:
-        return stop
-    requirement = _requirement(state)
-    loaded = ctx.resources.dataset(
-        state["dataset_path"], fingerprint=state.get("dataset_fingerprint")
-    )
-    if requirement.target_column not in loaded.frame.columns:
-        raise InvalidTargetError(
-            f"target column '{requirement.target_column}' is not in the dataset",
-            details={"run_id": state.get("run_id")},
-        )
-    meta = extract_meta_features(
-        loaded.frame, target_column=requirement.target_column
-    ).to_dict()
-    n_unique = categorical_cardinality(loaded.frame, requirement.target_column)
-    split = SplitSpec(
-        strategy=cast(Any, _split_strategy(requirement)),
-        test_size=config.HOLDOUT_FRACTION,
-        n_folds=config.CV_FOLDS,
-        seed=int(state.get("seed") or config.SEED),
-        group_column=requirement.group_column,
-        time_column=requirement.time_column,
-        hpo_max_rows=config.HPO_MAX_ROWS,
-    )
-    summary = dict(state.get("data_summary") or {})
-    summary.update(
-        {
-            "n_rows": loaded.n_rows,
-            "n_cols": loaded.n_cols,
-            "missing_pct": float(meta.get("missing_pct") or 0.0),
-            "categorical_ratio": float(meta.get("categorical_ratio") or 0.0),
-            "target_column": requirement.target_column,
-            "problem_type": requirement.problem_type,
-        }
-    )
-    return {
-        "meta_features": meta,
-        "categorical_cardinality": n_unique,
-        "split_spec": split,
-        "data_summary": summary,
-        "budget_started_at": time.time(),
-        "status": "running",
-    }
-
-
-def retrieve_knowledge(state: NPState, ctx: RunContext) -> dict:
-    """Retrieve similar past experiments for the planner; failures are recorded."""
-    try:
-        similar = retrieve_similar_experiments(
-            state.get("meta_features") or {},
-            path=ctx.store.path,
-            exclude_run_id=state.get("run_id"),
-        )
-    except Exception as exc:  # noqa: BLE001 - retrieval must never fail a run
-        message = f"{type(exc).__name__}: {exc}"
-        logger.warning("experiment retrieval failed: %s", message)
-        return {
-            "similar_experiments": [],
-            "knowledge_passages": [],
-            "iteration_fallbacks": [
-                {
-                    "category": "retrieval",
-                    "requested": "similar experiments",
-                    "selected": "none",
-                    "reason": message,
-                }
-            ],
-        }
-
-    enriched: list[dict] = []
-    for item in similar:
-        record = None
-        try:
-            record = ctx.store.get(item["run_id"])
-        except Exception:  # noqa: BLE001 - one unreadable row must not stop retrieval
-            record = None
-        entry = dict(item)
+def _similar_experiments(state: NPState, ctx: RunContext) -> list[SimilarExperiment]:
+    similar = []
+    for item in state.get("similar_experiments") or []:
+        record = ctx.repo.get_run(item["run_id"])
         if record is not None:
-            entry.update(
-                {
-                    "plan": record.plan,
-                    "composite_score": record.composite_score,
-                    "model_family": record.model_family,
-                }
-            )
-        enriched.append(entry)
-    return {"similar_experiments": enriched, "knowledge_passages": []}
+            similar.append(SimilarExperiment(record, item["similarity"]))
+    return similar
 
 
-# --- Iteration control ---------------------------------------------------------------
-
-
-def start_iteration(state: NPState, ctx: RunContext) -> dict:
-    """Advance the iteration counter and apply the run's hard limits."""
-    stop = _stop(state, ctx, "cancelled")
-    if stop is not None:
-        return stop
-    iteration = int(state.get("iteration") or 0) + 1
-    updates = plan_reset()
-    updates.update(
-        {
-            "iteration": iteration,
-            "previous_plan": state.get("plan"),
-            "status": "running",
-        }
+def _plan_profile(state: NPState) -> PlanProfile:
+    """What plan resolution needs to know about the dataset and the task."""
+    requirement = state["requirement"]
+    summary = state.get("data_summary") or {}
+    return PlanProfile(
+        problem_type=requirement.problem_type,
+        n_rows=int(summary.get("n_train", summary.get("n_rows", 0))),
+        categorical_cardinality=state.get("categorical_cardinality"),
+        glass_box=requires_glass_box(requirement.constraints),
     )
-    advanced = cast(NPState, {**state, "iteration": iteration})
-    cap = _stop(advanced, ctx, "iteration_cap")
-    if cap is not None:
-        updates.update(cap)
-        return updates
-    budget = _stop(advanced, ctx, "budget")
-    if budget is not None:
-        updates.update(budget)
-    return updates
 
 
-def plan(state: NPState, ctx: RunContext) -> dict:
-    """Step 6: the Planning Agent designs the next pipeline.
+def _memory_evidence(similar: list[SimilarExperiment]) -> dict[str, float]:
+    """Best final score of each model family among similar past runs."""
+    evidence: dict[str, float] = {}
+    for item in similar:
+        family = item.record.plan.get("model_family")
+        score = item.record.final_composite_score
+        if family and score is not None:
+            evidence[family] = max(score, evidence.get(family, score))
+    return evidence
 
-    A refinement (a decision of ``refine`` with a checked reflection) passes the
-    previous plan and the reflection so only the diagnosed block changes. A
-    retry after verification failed passes the failure back to the planner.
-    Once `MAX_PLAN_ATTEMPTS` planner plans have been rejected, or the planner
-    itself fails, the deterministic fallback plan is used instead.
-    """
-    stop = _stop(state, ctx, "cancelled")
-    if stop is not None:
-        return stop
-    attempt = int(state.get("plan_attempt") or 0)
-    requirement = _requirement(state)
-    iteration = int(state.get("iteration") or 1)
 
-    if attempt >= config.MAX_PLAN_ATTEMPTS:
-        return _fallback(
-            state,
-            requirement,
-            reason=(
-                state.get("verification_failure")
-                or f"the planner produced {attempt} plan(s) that did not verify"
-            ),
-        )
+def _memory_plans(similar: list[SimilarExperiment]) -> list[WarmStart]:
+    """Plans of similar past runs, as warm-start proposals, each with the
+    hyperparameters its model found. Records that do not parse against the
+    current schema are skipped rather than failing the run."""
+    proposals = []
+    for item in similar:
+        try:
+            plan = PlanSpec.model_validate(item.record.plan)
+        except ValidationError:
+            continue
+        report = item.record.final_report or {}
+        params = report.get("best_hyperparameters") or {}
+        proposals.append(WarmStart(plan=plan, best_params=params if report.get("model_family") == plan.model_family else {}))
+    return proposals
 
-    refine = state.get("last_reflection") is not None and not state.get("replan_requested")
-    try:
-        output = generate_plan(
-            requirement,
-            state.get("meta_features") or {},
-            goal=state.get("user_goal") or "",
-            similar_experiments=state.get("similar_experiments") or [],
-            previous_attempts=state.get("attempts") or [],
-            unsupported_recommendations=state.get("unsupported_recommendations") or [],
-            knowledge_passages=state.get("knowledge_passages") or [],
-            previous_plan=state.get("previous_plan") if refine else None,
-            reflection=state.get("last_reflection") if refine else None,
-            iteration=iteration,
-            llm=ctx.llm,
-            metadata={"run_id": state.get("run_id"), "attempt": attempt + 1},
-            verification_feedback=state.get("verification_failure"),
-        )
-    except Exception as exc:  # noqa: BLE001 - a planning failure falls back, never aborts
-        message = f"{type(exc).__name__}: {exc}"
-        logger.warning("planning failed on iteration %d: %s", iteration, message)
-        return _fallback(state, requirement, reason=message, error=message)
 
+def _input_columns(prepared) -> dict[str, str]:
+    """Column names and types for the saved model's signature (no values)."""
+    return {c: "string" if c in prepared.categorical_cols else "double" for c in prepared.X.columns}
+
+
+def _ask_for_target(spec, columns: list[str], reason: str) -> dict:
     return {
-        "candidate_plan": output.plan,
-        "plan_attempt": attempt + 1,
-        "plan_source": "planner",
-        "unsupported_recommendations": list(output.unsupported),
-        "agent_decisions": [
-            {
-                "agent": "planning",
-                "iteration": iteration,
-                "outcome": "planned",
-                "detail": (
-                    f"attempt {attempt + 1}: {output.plan.model_family} with "
-                    f"{output.plan.tuning.component}"
-                    + (" (refinement)" if refine else "")
-                ),
-            }
-        ],
+        "requirement": spec,
+        "status": "awaiting_clarification",
+        "clarification_question": (
+            f"{reason} Which column should be the prediction target? Available columns: {', '.join(columns)}"
+        ),
     }
 
 
-def verify_plan(state: NPState, ctx: RunContext) -> dict:
-    """Step 7: check the plan against the data and reject repeated plans."""
-    candidate = state.get("candidate_plan")
-    iteration = int(state.get("iteration") or 1)
-    if candidate is None:
-        return {
-            "verification_failure": "the planner returned no plan",
-            "failed_plan": None,
-            "plan": None,
-            "verification_failures": [
-                {
-                    "iteration": iteration,
-                    "kind": "empty_plan",
-                    "detail": "the planner returned no plan",
-                }
-            ],
-        }
+# --- requirement understanding ---------------------------------------------
 
-    requirement = _requirement(state)
-    frame = ctx.resources.frame(
-        state["dataset_path"], fingerprint=state.get("dataset_fingerprint")
-    )
-    cardinality = state.get("categorical_cardinality")
-    n_unique = int(
-        cardinality if cardinality is not None else categorical_cardinality(
-            frame, requirement.target_column
+
+def understand(state: NPState, runtime: Runtime[RunContext]) -> dict:
+    ctx = runtime.context
+    ctx.report("Understanding requirements and inspecting dataset", "requirement")
+    df = resources.dataframe(state)
+    meta_features = extract_meta_features(df, target_column=None)
+    spec = understand_requirement(state["user_goal"], meta_features, client=ctx.llm)
+
+    columns = [str(c) for c in df.columns]
+    matched = match_column(spec.target_column, columns)
+    if matched is None:
+        return _ask_for_target(spec, columns, f"I couldn't find a column named '{spec.target_column}'.")
+    spec.target_column = matched
+
+    if needs_clarification(spec):
+        return _ask_for_target(
+            spec,
+            columns,
+            f"I'm not fully sure which column you want to predict "
+            f"(best guess: '{spec.target_column}', confidence {spec.target_confidence:.0%}).",
         )
-    )
-    verification = check_plan(
-        candidate,
-        frame,
-        problem_type=requirement.problem_type,
-        target_column=requirement.target_column,
-    )
-    resolved, fallbacks = plan_helpers.resolved_plan(
-        candidate, problem_type=requirement.problem_type, n_unique=n_unique
-    )
-    signature = plan_signature(resolved)
-    seen = set(state.get("seen_signatures") or [])
-    seen.update(attempt.signature for attempt in state.get("attempts") or [])
+    return {"requirement": spec, "status": "running", "clarification_question": None}
 
-    if signature in seen:
-        reason = (
-            f"plan signature {signature} was already proposed or measured; "
-            "the same pipeline is not executed twice"
-        )
-        return {
-            "plan": None,
-            "plan_signature": signature,
-            "verification_failure": reason,
-            "plan_rejection": reason,
-            "failed_plan": resolved,
-            "duplicate_rejections": int(state.get("duplicate_rejections") or 0) + 1,
-            "seen_signatures": [signature],
-            "verification_failures": [
-                {
-                    "iteration": iteration,
-                    "kind": "duplicate",
-                    "signature": signature,
-                    "detail": reason,
-                }
-            ],
-        }
 
-    if not verification.passed:
-        detail = "; ".join(verification.failures)
-        return {
-            "plan": None,
-            "plan_signature": signature,
-            "verification_failure": detail,
-            "plan_rejection": detail,
-            "failed_plan": resolved,
-            "seen_signatures": [signature],
-            "verification_warnings": list(verification.warnings),
-            "verification_failures": [
-                {
-                    "iteration": iteration,
-                    "kind": "verification",
-                    "signature": signature,
-                    "failures": list(verification.failures),
-                }
-            ],
-        }
+def clarify(state: NPState, runtime: Runtime[RunContext]) -> dict:
+    """Pause until the user names the target column (§7)."""
+    df = resources.dataframe(state)
+    columns = [str(c) for c in df.columns]
+    answer = interrupt({"question": state["clarification_question"], "columns": columns})
 
-    warnings = list(verification.warnings)
-    previous = list(state.get("iteration_fallbacks") or [])
-    if fallbacks:
-        warnings.append(
-            f"{len(fallbacks)} component fallback(s) were applied by the registry"
-        )
+    rounds = state.get("clarification_rounds", 0) + 1
+    try:
+        requirement = apply_clarification_answer(state["requirement"], str(answer), df)
+    except InvalidClarification as exc:
+        update = {"clarification_rounds": rounds, "clarification_question": f"{exc}. Which column should be the prediction target?"}
+        if rounds >= config.MAX_CLARIFICATION_ROUNDS:
+            update["error"] = f"Could not determine the target column: {exc}"
+        return update
+
+    runtime.context.report("Resuming after target column clarification", "requirement")
     return {
-        "plan": resolved.model_copy(update={"iteration": iteration}),
-        "plan_signature": signature,
-        "plan_rejection": None,
-        "verification_failure": None,
-        "verification_warnings": _unique(warnings),
-        "seen_signatures": [signature],
-        "iteration_fallbacks": _dedupe_records([*previous, *fallbacks]),
+        "requirement": requirement,
+        "clarification_rounds": rounds,
+        "clarification_question": None,
         "status": "running",
     }
 
 
-# --- Execution, evaluation and scoring ------------------------------------------------
+# --- data and knowledge ------------------------------------------------------
 
 
-def execute(state: NPState, ctx: RunContext) -> dict:
-    """Step 9: run the verified plan through the deterministic execution engine."""
-    stop = _stop(state, ctx, "cancelled")
-    if stop is not None:
-        return stop
-    plan_spec = state.get("plan")
-    requirement = _requirement(state)
-    if plan_spec is None:
-        raise ExecutionError("execution was requested without a verified plan")
-    iteration = int(state.get("iteration") or 1)
-    run_id = str(state["run_id"])
-    frame = ctx.resources.frame(
-        state["dataset_path"], fingerprint=state.get("dataset_fingerprint")
-    )
-    settings = ExecutionConfig(
-        run_id=_attempt_id(run_id, iteration),
-        seed=int(state.get("seed") or config.SEED),
-        split=state.get("split_spec"),
-        explain=ctx.explain,
-        save_model=True,
-        models_dir=ctx.models,
-        drop_columns=tuple(state.get("drop_columns") or ()),
-    )
-    try:
-        outcome = ctx.executor(
-            frame,
-            plan_spec,
-            problem_type=requirement.problem_type,
-            target_column=requirement.target_column,
-            settings=settings,
-        )
-    except Exception as exc:  # noqa: BLE001 - an attempt failure is recorded, not fatal
-        message = f"{type(exc).__name__}: {exc}"
-        logger.warning("iteration %d failed to execute: %s", iteration, message)
-        return {
-            "last_execution": None,
-            "last_attempt_result": None,
-            "execution_failure": message,
-            "verification_failure": f"the verified plan failed to execute: {message}",
-            "execution_errors": [
-                {
-                    "node": "execute",
-                    "iteration": iteration,
-                    "signature": state.get("plan_signature") or "",
-                    "kind": "execution",
-                    "error": message,
-                }
-            ],
-        }
-
-    return {
-        "last_execution": outcome.result,
-        "last_attempt_result": outcome.attempt,
-        "last_holdout_metrics": dict(outcome.holdout_metrics),
-        "last_cv_metrics": {
-            name: summary.model_dump(mode="json")
-            for name, summary in outcome.cv_metrics.items()
+def prepare(state: NPState, runtime: Runtime[RunContext]) -> dict:
+    """Profile columns, fix the split, scan for leakage, open the tracking
+    parent run — once per run."""
+    ctx = runtime.context
+    ctx.report("Profiling columns and checking for leakage", "execute")
+    prepared = resources.prepared_data(state)
+    df = resources.dataframe(state)
+    requirement = state["requirement"]
+    meta_features = extract_meta_features(df, target_column=requirement.target_column)
+    parent_run = ctx.tracker.start_parent(
+        state["run_id"],
+        tags={
+            "neuralpilot.dataset": state["dataset_name"],
+            "neuralpilot.problem_type": requirement.problem_type,
+            "neuralpilot.target": requirement.target_column,
         },
-        "last_model_path": outcome.model_path,
-        "last_best_params": dict(outcome.best_params),
-        "execution_failure": None,
-        "candidates": [
-            {
-                "source": "planner",
-                "signature": state.get("plan_signature") or "",
-                "plan": plan_spec.model_dump(mode="json"),
-            }
-        ],
+    )
+    return {
+        "data_summary": prepared.summary(),
+        "data_notes": list(prepared.notes),
+        "categorical_cardinality": prepared.categorical_cardinality(),
+        "meta_features": asdict(meta_features),
+        "budget_started_at": state.get("budget_started_at") or time.time(),
+        "mlflow_run_id": parent_run,
     }
 
 
-def evaluate(state: NPState, ctx: RunContext) -> dict:
-    """Step 10: turn the measured attempt into a validation report and summary."""
-    attempt_result = state.get("last_attempt_result")
-    plan_spec = state.get("plan")
-    if attempt_result is None or plan_spec is None:
-        raise ExecutionError("evaluation was requested without a measured attempt")
-    requirement = _requirement(state)
-    execution = state.get("last_execution")
-    validation = build_report(
-        attempt=attempt_result,
-        metrics=state.get("last_holdout_metrics") or {},
-        model_family=plan_spec.model_family,
-        weights=requirement.constraint_weights,
-        constraints=requirement.constraints,
-        block_diagnostics=execution.diagnostics if execution is not None else (),
+def retrieve_knowledge(state: NPState, runtime: Runtime[RunContext]) -> dict:
+    """Similar past runs (usable evidence, same task type, above MIN_SIMILARITY)
+    and the documentation passages the planner may cite (Phase 8)."""
+    ctx = runtime.context
+    ctx.report("Finding similar experiments and documentation")
+    similar = ctx.repo.retrieve_similar_experiments(
+        _meta_features(state), k=config.RETRIEVAL_TOP_K, problem_type=state["requirement"].problem_type
     )
-    stats = attempt_result.cv.get(attempt_result.primary_metric)
-    summary = AttemptSummary(
-        signature=state.get("plan_signature") or plan_signature(plan_spec),
-        iteration=int(state.get("iteration") or 1),
-        model_family=plan_spec.model_family,
-        preprocessing=[step.component for step in plan_spec.preprocessing],
-        feature_engineering=[step.name for step in plan_spec.feature_engineering],
-        tuning=plan_spec.tuning.component,
-        primary_metric=attempt_result.primary_metric,
-        cv_mean=float(stats.mean) if stats is not None else 0.0,
-        cv_std=float(stats.std) if stats is not None else 0.0,
-        composite_score=validation.composite_score,
+    return {
+        "similar_experiments": [{"run_id": s.record.run_id, "similarity": s.similarity} for s in similar],
+        "knowledge_passages": _documentation(state, ctx),
+    }
+
+
+def _documentation(state: NPState, ctx: RunContext) -> list[dict]:
+    """Passages from the offline index. Retrieval is advisory: if it fails the
+    run continues without passages, and the failure is logged."""
+    if ctx.knowledge is None:
+        return []
+    requirement = state["requirement"]
+    try:
+        query = query_for(_meta_features(state), requirement.problem_type, glass_box=_plan_profile(state).glass_box)
+        passages = retrieve(
+            ctx.knowledge,
+            query,
+            problem_type=requirement.problem_type,
+            registry_components=registry_component_names(),
+        )
+    except Exception:
+        logger.warning("run=%s documentation retrieval failed; continuing without it", state["run_id"], exc_info=True)
+        return []
+    return [passage.to_state() for passage in passages]
+
+
+# --- one iteration -----------------------------------------------------------
+
+
+def start_iteration(state: NPState, runtime: Runtime[RunContext]) -> dict:
+    """Guardrails before spending more compute: cancellation and budget."""
+    ctx = runtime.context
+    if ctx.cancelled():
+        return forced_stop(state, "Run cancelled by user; finalizing the best attempt so far.")
+    if state.get("best") is not None and budget_left_s(state) <= 0:
+        return forced_stop(
+            state, "Guardrail: the run's compute budget is exhausted; finalizing the best attempt so far."
+        )
+    return plan_reset()
+
+
+def plan(state: NPState, runtime: Runtime[RunContext]) -> dict:
+    """Ask the planning agent for one pipeline plan."""
+    ctx = runtime.context
+    attempt = state.get("plan_attempt", 0) + 1
+    ctx.report(f"Planning and verifying pipeline (attempt {attempt}/{config.MAX_PLAN_ATTEMPTS})", "plan")
+
+    failed_plan = state.get("failed_plan")
+    verification_failure = state.get("verification_failure") if failed_plan is not None else None
+    data_summary = state["data_summary"]
+    candidate = generate_plan(
+        state["requirement"],
+        _meta_features(state),
+        _similar_experiments(state, ctx),
+        client=ctx.llm,
+        iteration=state.get("iteration", 0) + 1,
+        previous_plan=failed_plan if verification_failure else state.get("previous_plan"),
+        reflection=state.get("last_reflection"),
+        verification_failure=verification_failure,
+        attempts=list(state.get("attempts") or []),
+        replan=state.get("replan_requested", False),
+        rejection=state.get("plan_rejection"),
+        dataset_profile={
+            "primary_metric": data_summary["primary_metric"],
+            "excluded_columns": data_summary["excluded_columns"],
+            "balanced_class_weights": data_summary["balanced_class_weights"],
+        },
+        unsupported=list(state.get("unsupported_recommendations") or []),
+        passages=list(state.get("knowledge_passages") or []),
+    )
+    return {"candidate_plan": candidate, "plan_attempt": attempt}
+
+
+def resolve_plan(state: NPState, runtime: Runtime[RunContext]) -> dict:
+    """Verify the candidate, map its components onto the registry, and reject
+    repeats of executed plans (audit G3).
+
+    A plan that fails verification or cannot be resolved is sent back to the
+    planner with the reason. A repeat is sent back once with an explicit
+    rejection; after that (or when the attempts run out) the next untried
+    registry variant is used instead. An accepted plan also gets its
+    challengers built here (Phase 4)."""
+    ctx = runtime.context
+    candidate = state["candidate_plan"]
+    requirement = state["requirement"]
+    attempt = state.get("plan_attempt", 1)
+    last_attempt = attempt >= config.MAX_PLAN_ATTEMPTS
+    iteration = state.get("iteration", 0) + 1
+    df = resources.dataframe(state)
+
+    retrieved_ids = {p["id"] for p in state.get("knowledge_passages") or []}
+    candidate, citation_warnings = check_citations(candidate, retrieved_ids)
+    verification = verify_plan(candidate, requirement, df)
+    if not verification.passed:
+        failure = "; ".join(verification.failures)
+        update = {"failed_plan": candidate, "verification_failure": failure}
+        if last_attempt:
+            update["error"] = (
+                f"Plan repeatedly failed verification after {config.MAX_PLAN_ATTEMPTS} attempts: {failure}"
+            )
+        return update
+
+    similar = _similar_experiments(state, ctx)
+    resolution = resolve(
+        candidate,
+        _plan_profile(state),
+        iteration=iteration,
         source="planner",
-        latency_ms_per_1k=float(attempt_result.resources.latency_ms_per_1k),
+        prior_evidence=_memory_evidence(similar),
+    )
+    substitutions = list(resolution.substitutions)
+    if isinstance(resolution, PlanRejection):
+        failure = resolution.reason
+        update = {
+            "failed_plan": candidate,
+            "verification_failure": failure,
+            "unsupported_recommendations": substitutions,
+        }
+        if last_attempt:
+            update["error"] = f"Plan could not be resolved after {config.MAX_PLAN_ATTEMPTS} attempts: {failure}"
+        return update
+    resolved = resolution.plan
+
+    cardinality = state.get("categorical_cardinality")
+    tried = {a.signature for a in state.get("attempts") or []}
+    signature = plan_signature(resolved, categorical_cardinality=cardinality)
+    base = {
+        "failed_plan": None,
+        "verification_failure": None,
+        "verification_warnings": [*verification.warnings, *citation_warnings],
+        "unsupported_recommendations": substitutions,
+    }
+    if signature not in tried:
+        return {**base, **_accepted(resolved, "planner", state, similar, tried, iteration)}
+
+    duplicate_rejections = state.get("duplicate_rejections", 0)
+    if duplicate_rejections >= 1 or last_attempt:
+        fallback = next_untried_plan(resolved, requirement, tried, cardinality)
+        if fallback is None:
+            return {**base, **forced_stop(state, "Guardrail: every registry configuration has already been tried.")}
+        return {**base, **_accepted(fallback, "deterministic_fallback", state, similar, tried, iteration)}
+    return {
+        **base,
+        "duplicate_rejections": duplicate_rejections + 1,
+        "plan_rejection": (
+            f"plan signature {signature} ({resolved.model_family}) was already executed in this run. "
+            f"Propose a configuration that is not in the 'Already tried' list."
+        ),
+    }
+
+
+def _accepted(
+    plan: PlanSpec,
+    source: str,
+    state: NPState,
+    similar: list[SimilarExperiment],
+    tried: set[str],
+    iteration: int,
+) -> dict:
+    """The plan to execute, plus the challengers that will run beside it."""
+    candidates, substitutions = build_candidates(
+        plan,
+        _plan_profile(state),
+        iteration=iteration,
+        tried=tried,
+        memory_plans=_memory_plans(similar),
+        prior_evidence=_memory_evidence(similar),
+    )
+    return {
+        "plan": plan,
+        "plan_source": source,
+        "candidates": candidates,
+        "unsupported_recommendations": substitutions,
+    }
+
+
+def execute(state: NPState, runtime: Runtime[RunContext]) -> dict:
+    """Measure every candidate of this iteration (CV on the training split
+    only) and keep the best one so far.
+
+    The planner's plan is always measured first and is the one that is
+    reflected on. Challengers share the iteration's trial cap and timeout,
+    are skipped when the budget is nearly used, and a failing challenger is
+    recorded rather than failing the run.
+
+    Scoring lives here rather than in a separate node because the fitted
+    pipeline cannot be stored in graph state: it has to be kept (or
+    dropped) in the same step that produced it."""
+    ctx = runtime.context
+    requirement = state["requirement"]
+    iteration = state.get("iteration", 0) + 1
+    cardinality = state.get("categorical_cardinality")
+    candidates = state.get("candidates") or [CandidatePlan(source="planner", plan=state["plan"])]
+    prepared = resources.prepared_data(state)
+
+    # Resolved the same way `run_attempt` resolves it (auto-detect), so the
+    # device reported for an attempt is the one it will train on.
+    gpu_enabled, _ = resolve_gpu(None)
+
+    share = len(candidates)
+    trials_each = max(config.HPO_MAX_TRIALS // share, config.MIN_TRIALS_PER_CANDIDATE)
+    timeout_each = max(1.0, min(config.HPO_TIMEOUT_S, budget_left_s(state) * 0.8)) / share
+
+    best = state.get("best")
+    best_summary = best.summary if best else None
+    update: dict = {}
+    attempts: list[AttemptSummary] = []
+    log: list[dict] = []
+    planner_result = None
+
+    for index, candidate in enumerate(candidates):
+        signature = plan_signature(candidate.plan, categorical_cardinality=cardinality)
+        if index > 0:
+            skip_reason = _challenger_skip_reason(state, ctx)
+            if skip_reason:
+                log.append(_candidate_entry(candidate, signature, "skipped", reason=skip_reason))
+                continue
+        label = candidate.plan.model_family if index == 0 else f"{candidate.plan.model_family} (challenger)"
+        # The device the attempt resolves for itself, so the first line of the
+        # attempt already says where it runs; the engine repeats it per line.
+        device = device_label(candidate.plan.model_family, gpu_enabled)
+        ctx.report(f"Training and evaluating {label}", "execute", device=device)
+        try:
+            outcome = run_attempt(
+                candidate.plan,
+                prepared,
+                budget=AttemptBudget(max_trials=trials_each, hpo_timeout_s=timeout_each),
+                progress_callback=lambda task, *, progress=None, device=None: ctx.report(
+                    task, "execute", progress=progress, device=device
+                ),
+                cancel_event=ctx.cancel_event,
+                tracker=ctx.tracker,
+                tracking_tags={
+                    "neuralpilot.iteration": str(iteration),
+                    "neuralpilot.candidate_source": candidate.source,
+                },
+                warm_start_params=candidate.warm_start_params or None,
+            )
+        except Exception as exc:
+            if index == 0:
+                raise
+            logger.warning("run=%s challenger %s failed", state["run_id"], candidate.plan.model_family, exc_info=True)
+            log.append(_candidate_entry(candidate, signature, "failed", reason=str(exc) or type(exc).__name__))
+            continue
+
+        validation, summary = _score(outcome, candidate, iteration, requirement)
+        attempts.append(summary)
+        log.append(_candidate_entry(candidate, signature, "ok", summary=summary))
+        if index == 0:
+            planner_result = (outcome.result, validation, summary)
+        if is_better(summary, best_summary, outcome.result.attempt.split.n_folds):
+            resources.keep_best_pipeline(state["run_id"], outcome.pipeline)
+            best = BestAttempt(
+                iteration=iteration,
+                plan=candidate.plan,
+                summary=summary,
+                validation=validation,
+                attempt=outcome.result.attempt,
+            )
+            best_summary = summary
+            update["best"] = best
+
+    execution, validation, summary = planner_result
+    update.update(
+        {
+            "last_execution": execution,
+            "last_validation": validation,
+            "last_summary": summary,
+            "attempts": attempts,
+            "score_history": [validation.composite_score],
+            "iteration_candidates": log,
+        }
+    )
+    return update
+
+
+def _score(
+    outcome: AttemptOutcome, candidate: CandidatePlan, iteration: int, requirement: RequirementSpec
+) -> tuple[ValidationReport, AttemptSummary]:
+    """Composite score, constraint checks and the compact attempt record."""
+    execution = outcome.result
+    attempt = execution.attempt
+    validation = compute_validation(
+        raw_metrics=execution.metrics,
+        latency_ms_per_1k=attempt.resources.latency_ms_per_1k,
+        model_family=attempt.model_family,
+        problem_type=requirement.problem_type,
+        weights=requirement.constraint_weights,
+        per_block_diagnostics=execution.diagnostics,
+        primary_metric=attempt.primary_metric,
+    )
+    validation = evaluate_attempt(validation, attempt, requirement)
+    plan_spec = candidate.plan
+    summary = AttemptSummary(
+        signature=outcome.signature,
+        iteration=iteration,
+        model_family=attempt.model_family,
+        preprocessing=[s.component for s in plan_spec.preprocessing],
+        feature_engineering=[s.name for s in plan_spec.feature_engineering],
+        tuning=f"{plan_spec.tuning.component}({min(plan_spec.tuning.n_trials, config.HPO_MAX_TRIALS)})",
+        primary_metric=attempt.primary_metric,
+        cv_mean=attempt.cv_score,
+        cv_std=attempt.cv[attempt.primary_metric].std,
+        composite_score=validation.composite_score,
+        source=candidate.source,
+        latency_ms_per_1k=attempt.resources.latency_ms_per_1k,
         interp_norm=validation.interp_norm,
         feasible=validation.feasible,
-        constraint_results=list(validation.constraint_results),
-        best_params=dict(attempt_result.best_params),
+        constraint_results=validation.constraint_results,
+        best_params=attempt.best_params,
     )
-    return {
-        "last_validation": validation,
-        "last_summary": summary,
-        "attempts": [summary],
-        "holdout_evaluations": int(state.get("holdout_evaluations") or 0) + 1,
-        "iteration_candidates": [
-            {
-                "source": summary.source,
-                "signature": summary.signature,
-                "model_family": summary.model_family,
-                "cv_mean": summary.cv_mean,
-                "cv_std": summary.cv_std,
-                "composite_score": validation.composite_score,
-                "feasible": validation.feasible,
-                "latency_ms_per_1k": summary.latency_ms_per_1k,
-            }
-        ],
-    }
+    return validation, summary
 
 
-def score(state: NPState, ctx: RunContext) -> dict:
-    """Step 11: record the composite score and keep the best attempt on CV."""
-    summary = state.get("last_summary")
-    validation = state.get("last_validation")
-    attempt_result = state.get("last_attempt_result")
-    plan_spec = state.get("plan")
-    if summary is None or validation is None or attempt_result is None or plan_spec is None:
-        raise ExecutionError("scoring was requested without a completed evaluation")
-    best = state.get("best")
-    candidate = BestAttempt(
-        iteration=int(state.get("iteration") or 1),
-        plan=plan_spec,
-        summary=summary,
-        validation=validation,
-        attempt=attempt_result,
-    )
-    return {
-        "best": candidate if _is_better(candidate, best) else best,
-        "score_history": [float(validation.composite_score)],
-    }
-
-
-# --- Recording, reflection and decision ----------------------------------------------
-
-
-def record(state: NPState, ctx: RunContext) -> dict:
-    """Step 12: persist the experiment record and log this candidate to MLflow."""
-    summary = state.get("last_summary")
-    validation = state.get("last_validation")
-    if summary is None or validation is None:
-        raise ExecutionError("recording was requested without a completed evaluation")
-    run_id = str(state["run_id"])
-    updates: dict[str, Any] = {}
-
-    tracker = ctx.tracker_client()
-    mlflow_id = state.get("mlflow_run_id")
-    if not mlflow_id:
-        mlflow_id = tracker.start_run(
-            run_id,
-            name=run_id,
-            params={
-                "dataset": state.get("dataset_name") or "",
-                "target": _requirement(state).target_column,
-                "problem_type": _requirement(state).problem_type,
-                "n_rows": (state.get("data_summary") or {}).get("n_rows"),
-                "seed": state.get("seed"),
-                "max_iterations": state.get("max_iterations"),
-            },
-            tags={"neuralpilot.iteration": int(state.get("iteration") or 1)},
-        )
-        if mlflow_id:
-            updates["mlflow_run_id"] = mlflow_id
-
-    tracker.log_metrics(
-        mlflow_id,
-        {
-            "composite_score": validation.composite_score,
-            "accuracy_norm": validation.accuracy_norm,
-            "latency_norm": validation.latency_norm,
-            "interp_norm": validation.interp_norm,
-            "cv_mean": summary.cv_mean,
-            "cv_std": summary.cv_std,
-            "latency_ms_per_1k": summary.latency_ms_per_1k,
-            **{f"holdout_{name}": value for name, value in validation.raw_metrics.items()},
-        },
-        step=int(state.get("iteration") or 1),
-    )
-    model_path = state.get("last_model_path")
-    if model_path:
-        tracker.log_artifact(mlflow_id, model_path)
-
-    try:
-        ctx.store.save(_experiment_record(cast(NPState, {**state, **updates})))
-    except Exception as exc:  # noqa: BLE001 - a store failure is recorded, not fatal
-        message = f"{type(exc).__name__}: {exc}"
-        return {
-            **updates,
-            "execution_errors": [
-                {
-                    "node": "record",
-                    "iteration": int(state.get("iteration") or 1),
-                    "kind": "repository",
-                    "error": message,
-                }
-            ],
-        }
-    return updates
-
-
-def reflect(state: NPState, ctx: RunContext) -> dict:
-    """Step 13: the Reflection Agent names the weakest block of this attempt.
-
-    A cancellation is not checked here: the decision node turns it into a
-    forced stop, so a cancelled run still records its iteration and its
-    decision instead of ending silently.
-    """
-    validation = state.get("last_validation")
-    plan_spec = state.get("plan")
-    if validation is None or plan_spec is None:
-        return {"reflection": None}
-    iteration = int(state.get("iteration") or 1)
-    try:
-        reflection = reflect_agent(
-            plan_spec,
-            validation,
-            execution=state.get("last_execution"),
-            previous_attempts=state.get("attempts") or [],
-            iteration=iteration,
-            llm=ctx.llm,
-            metadata={"run_id": state.get("run_id")},
-        )
-    except Exception as exc:  # noqa: BLE001 - reflection failure must not lose a best attempt
-        message = f"{type(exc).__name__}: {exc}"
-        logger.warning("reflection failed on iteration %d: %s", iteration, message)
-        return {
-            "reflection": None,
-            "execution_errors": [
-                {
-                    "node": "reflect",
-                    "iteration": iteration,
-                    "kind": "agent",
-                    "error": message,
-                }
-            ],
-            "agent_decisions": [
-                {
-                    "agent": "reflection",
-                    "iteration": iteration,
-                    "outcome": "unavailable",
-                    "detail": message,
-                }
-            ],
-        }
-    return {
-        "reflection": reflection,
-        "weakest_block_history": [reflection.weakest_block],
-        "agent_decisions": [
-            {
-                "agent": "reflection",
-                "iteration": iteration,
-                "outcome": "reflected",
-                "detail": (
-                    f"weakest_block={reflection.weakest_block} "
-                    f"action={reflection.proposed_action} "
-                    f"suggestions={len(reflection.suggestions)}"
-                ),
-            }
-        ],
-    }
-
-
-def decide(state: NPState, ctx: RunContext) -> dict:
-    """Steps 14-15: the Decision Agent, then the deterministic guardrails."""
-    iteration = int(state.get("iteration") or 1)
-    max_iterations = int(state.get("max_iterations") or config.MAX_ITERATIONS)
-    best = state.get("best")
-    decision = decide_agent(
-        iteration=iteration,
-        max_iterations=max_iterations,
-        scores=state.get("score_history") or [],
-        weakest_blocks=state.get("weakest_block_history") or [],
-        reflection=state.get("reflection"),
-        best_iteration=best.iteration if best is not None else None,
-        best_feasible=bool(best.validation.feasible) if best is not None else True,
-        cancelled=bool(state.get("cancelled")) or ctx.is_cancelled(state.get("run_id")),
-        budget_exhausted=_budget_exhausted(state),
-    )
-    decision = guard_decision(decision, state=state)
-    log = _iteration_log(state, decision)
-    updates: dict[str, Any] = {
-        "decision": decision,
-        "replan_requested": decision.decision == "replan",
-        "last_reflection": state.get("reflection") if decision.decision == "refine" else None,
-        "iteration_logs": [log],
-        "agent_decisions": [
-            {
-                "agent": "decision",
-                "iteration": iteration,
-                "outcome": decision.decision,
-                "detail": decision.rationale,
-                "forced": bool(decision.forced),
-            }
-        ],
-    }
-    try:
-        ctx.store.record_iteration(str(state["run_id"]), log)
-    except Exception as exc:  # noqa: BLE001 - history is recorded as an error, not fatal
-        updates["execution_errors"] = [
-            {
-                "node": "decide",
-                "iteration": iteration,
-                "kind": "repository",
-                "error": f"{type(exc).__name__}: {exc}",
-            }
-        ]
-    tracker = ctx.tracker_client()
-    tracker.log_metrics(
-        state.get("mlflow_run_id"),
-        {"decision_forced": 1.0 if decision.forced else 0.0},
-        step=iteration,
-    )
-    return updates
-
-
-# --- Output --------------------------------------------------------------------------
-
-
-def finalize(state: NPState, ctx: RunContext) -> dict:
-    """Step 17: build the final report from the best completed attempt."""
-    best = state.get("best")
-    if best is None:
-        raise ExecutionError(
-            "the run has no completed attempt to finalize",
-            details={"run_id": state.get("run_id")},
-        )
-    model_path = _final_model_path(best.iteration, state, ctx)
-    decision = _ending_decision(state)
-    report = build_final_report({**state, "decision": decision}, model_path=model_path)
-    return {
-        "model_path": model_path,
-        "decision": decision,
-        "final_metrics": dict(report.holdout_metrics),
-        "final_report": report.model_dump(mode="json"),
-        "status": "finalized",
-    }
-
-
-def persist(state: NPState, ctx: RunContext) -> dict:
-    """Step 18: write the final report and the run's final experiment record."""
-    report = state.get("final_report")
-    if not report:
-        raise ExecutionError("there is no final report to persist")
-    run_id = str(state["run_id"])
-    path = ctx.reports / f"{run_id}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        temporary.write_text(
-            json.dumps(report, indent=2, sort_keys=True, default=str), encoding="utf-8"
-        )
-        os.replace(temporary, path)
-    except OSError as exc:
-        raise ExecutionError(
-            f"the final report could not be written: {exc}", details={"path": str(path)}
-        ) from exc
-
-    try:
-        ctx.store.save(_experiment_record(state, final=True))
-    except Exception as exc:  # noqa: BLE001 - the report file is already written
-        logger.warning("the final experiment record could not be saved: %s", exc)
-
-    tracker = ctx.tracker_client()
-    mlflow_id = state.get("mlflow_run_id")
-    tracker.log_artifact(mlflow_id, path)
-    tracker.finish(mlflow_id)
-    new_failures = _new_tracking_failures(state, ctx)
-    return {
-        "status": "finalized",
-        "final_report": report,
-        **({"tracking_failures": new_failures} if new_failures else {}),
-    }
-
-
-def fail(state: NPState, ctx: RunContext) -> dict:
-    """Record the failure, keep the best attempt and close the run's tracking."""
-    message = (
-        str(
-            state.get("error")
-            or state.get("execution_failure")
-            or state.get("verification_failure")
-            or ""
-        ).strip()
-        or _stop_message(state)
-    )
-    run_id = str(state.get("run_id") or "unknown")
-    logger.warning("run %s failed in %s: %s", run_id, state.get("failed_node"), message)
-    try:
-        ctx.store.save(_experiment_record(state, failed=True, rationale=message))
-    except Exception as exc:  # noqa: BLE001 - reporting the failure must not raise
-        logger.warning("the failed run's record could not be saved: %s", exc)
-    tracker = ctx.tracker_client()
-    tracker.finish(state.get("mlflow_run_id"), failed=True)
-    new_failures = _new_tracking_failures(state, ctx)
-    return {
-        "status": "failed",
-        "error": message,
-        "failed_node": state.get("failed_node") or "fail",
-        **({"tracking_failures": new_failures} if new_failures else {}),
-    }
-
-
-# --- Helpers: control ------------------------------------------------------------------
-
-
-def _stop(state: NPState, ctx: RunContext, reason: StopReason) -> dict | None:
-    """A stop update when the run is cancelled, or None to continue."""
-    if reason == "cancelled" and (
-        ctx.is_cancelled(state.get("run_id")) or state.get("cancelled")
-    ):
-        return {"cancelled": True, "stop_requested": "cancelled"}
-    if reason == "budget" and _budget_exhausted(state):
-        return {"stop_requested": "budget"}
-    if reason == "iteration_cap":
-        iteration = int(state.get("iteration") or 0)
-        max_iterations = int(state.get("max_iterations") or config.MAX_ITERATIONS)
-        if iteration > max_iterations:
-            return {"stop_requested": "iteration_cap"}
+def _challenger_skip_reason(state: NPState, ctx: RunContext) -> str | None:
+    if ctx.cancelled():
+        return "run cancelled"
+    if budget_left_s(state) < config.CHALLENGER_MIN_BUDGET_S:
+        return "compute budget nearly used"
     return None
 
 
-def _budget_exhausted(state: NPState) -> bool:
-    started = state.get("budget_started_at")
-    budget = state.get("budget_s")
-    if not started or not budget:
-        return False
-    return float(time.time()) - float(started) >= float(budget)
-
-
-def _stop_message(state: NPState) -> str:
-    reason = str(state.get("stop_requested") or "")
-    if reason == "cancelled":
-        return "the run was cancelled before any attempt completed"
-    if reason == "budget":
-        return "the run's compute budget was exhausted before any attempt completed"
-    if reason == "iteration_cap":
-        return "the run stopped at its iteration cap without a completed attempt"
-    return "the run stopped without a completed attempt"
-
-
-# --- Helpers: plans ----------------------------------------------------------------------
-
-
-def _fallback(
-    state: NPState,
-    requirement: RequirementSpec,
+def _candidate_entry(
+    candidate: CandidatePlan,
+    signature: str,
+    status: str,
     *,
-    reason: str,
-    error: str | None = None,
+    summary: AttemptSummary | None = None,
+    reason: str | None = None,
 ) -> dict:
-    """Build and record the deterministic fallback plan."""
-    plan_spec = deterministic_plan(
-        requirement,
-        n_unique=int(state.get("categorical_cardinality") or 0),
-        iteration=int(state.get("iteration") or 1),
-    )
-    updates: dict[str, Any] = {
-        "candidate_plan": plan_spec,
-        "plan_source": "deterministic_fallback",
-        "iteration_fallbacks": [
-            *list(state.get("iteration_fallbacks") or []),
-            {
-                "category": "plan",
-                "requested": "planner",
-                "selected": "deterministic_fallback",
-                "reason": _trim(reason, 500),
-            },
-        ],
-        "agent_decisions": [
-            {
-                "agent": "planning",
-                "iteration": int(state.get("iteration") or 1),
-                "outcome": "fallback",
-                "detail": _trim(reason, 500),
-            }
-        ],
+    """One row of the iteration's candidate log (Deliverable 8.5)."""
+    return {
+        "signature": signature,
+        "model_family": candidate.plan.model_family,
+        "source": candidate.source,
+        "status": status,
+        "cv_mean": summary.cv_mean if summary else None,
+        "cv_std": summary.cv_std if summary else None,
+        "composite_score": summary.composite_score if summary else None,
+        "feasible": summary.feasible if summary else None,
+        "reason": reason,
     }
-    if error is not None:
-        updates["execution_errors"] = [
-            {
-                "node": "plan",
-                "iteration": int(state.get("iteration") or 1),
-                "kind": "agent",
-                "error": error,
-            }
-        ]
-    return updates
 
 
-# --- Helpers: requirements ----------------------------------------------------------------
-
-
-def _requirement(state: NPState) -> RequirementSpec:
-    requirement = state.get("requirement")
-    if requirement is None:
-        raise ExecutionError("the run has no requirement specification yet")
-    return requirement
-
-
-def _column_names(state: NPState) -> list[str]:
-    columns = (state.get("meta_features") or {}).get("columns") or []
-    return [str(item["name"]) for item in columns if isinstance(item, dict) and item.get("name")]
-
-
-def _match_column(answer: str, names: list[str]) -> str | None:
-    """The dataset column the answer names, or None when it names none uniquely."""
-    text = str(answer or "").strip().strip("\"'` ")
-    if not text:
-        return None
-    lowered = text.lower()
-    for name in names:
-        if name.lower() == lowered:
-            return name
-    mentioned = [name for name in names if name.lower() in lowered]
-    return mentioned[0] if len(mentioned) == 1 else None
-
-
-def _ask_again(names: list[str]) -> str:
-    listing = ", ".join(repr(name) for name in names[:_QUESTION_COLUMNS])
-    return (
-        "That answer does not name a column in this dataset. Which column should be "
-        f"predicted? The columns start with: {listing or '(none)'}."
+def reflect(state: NPState, runtime: Runtime[RunContext]) -> dict:
+    """Ask the Reflection Agent, then keep only the suggestions this run can use:
+    each must resolve against the registry to a configuration not yet executed.
+    A reflection whose suggestions are all dead proposes no change."""
+    ctx = runtime.context
+    ctx.report("Reflecting on the weakest pipeline block")
+    iteration = state.get("iteration", 0) + 1
+    attempts = list(state.get("attempts") or [])
+    reflection = reflection_agent(
+        state["last_validation"],
+        client=ctx.llm,
+        attempts=attempts,
+        iteration=iteration,
+        budget_left_s=budget_left_s(state),
+        unsupported=list(state.get("unsupported_recommendations") or []),
     )
 
-
-def _requirement_with_target(
-    requirement: RequirementSpec, column: str, meta: dict
-) -> RequirementSpec:
-    """The requirement re-stated with the target the user confirmed."""
-    column_meta = next(
-        (
-            item
-            for item in meta.get("columns") or []
-            if isinstance(item, dict) and str(item.get("name")) == column
-        ),
-        {},
+    tried = {a.signature for a in attempts}
+    usable, substitutions = usable_suggestions(
+        reflection.suggestions, state["plan"], _plan_profile(state), iteration=iteration, tried=tried
     )
-    n_unique = int(column_meta.get("n_unique") or 0)
-    problem_type = requirement.problem_type
-    if column_meta.get("is_categorical"):
-        problem_type = "classification"
-    elif n_unique > config.TARGET_MAX_CLASSES:
-        problem_type = "regression"
-    primary = requirement.primary_metric if problem_type == requirement.problem_type else None
-    return requirement.model_copy(
-        update={
-            "target_column": column,
-            "target_confidence": 1.0,
-            "problem_type": problem_type,
-            "primary_metric": primary,
-            "assumptions": _unique(
-                [
-                    *requirement.assumptions,
-                    f"the user confirmed target column '{column}' when asked",
-                ]
-            ),
-        }
+    kept = [suggestion for suggestion, _ in usable]
+    notes = list(reflection.guard_notes)
+    if len(kept) < len(reflection.suggestions):
+        notes.append(
+            f"{len(reflection.suggestions) - len(kept)} suggested component(s) were unsupported or already executed"
+        )
+    proposed = reflection.proposed_action
+    if reflection.suggestions and not kept:
+        proposed = "none"
+    reflection = reflection.model_copy(
+        update={"suggestions": kept, "guard_notes": notes, "proposed_action": proposed}
     )
+    return {
+        "reflection": reflection,
+        "weakest_block_history": [reflection.weakest_block],
+        "unsupported_recommendations": substitutions,
+    }
 
 
-def _split_strategy(requirement: RequirementSpec) -> str:
-    if requirement.time_column:
-        return "time"
-    if requirement.group_column:
-        return "group"
-    return "stratified" if requirement.problem_type == "classification" else "random"
+def decide(state: NPState, runtime: Runtime[RunContext]) -> dict:
+    """accept / refine / replan / stop, by the deterministic rules in
+    `graph/decision.py`. No LLM is called here: every input is numeric or a
+    checked claim."""
+    ctx = runtime.context
+    ctx.report("Choosing whether to refine, replan, or finish")
+    iteration = state.get("iteration", 0) + 1
+    validation = state["last_validation"]
+    reflection = state["reflection"]
+    execution = state["last_execution"]
+    attempt = execution.attempt
+    summary = state["last_summary"]
+    best = state.get("best")
 
-
-def _leakage_drops(quality: dict) -> list[str]:
-    if str(config.LEAKAGE_ACTION).strip().lower() != "drop":
-        return []
-    return sorted(
-        {
-            str(item["column"])
-            for item in quality.get("leakage_suspects") or []
-            if isinstance(item, dict) and item.get("column")
-        }
+    decision = decide_route(
+        cancelled=ctx.cancelled(),
+        budget_exhausted=budget_left_s(state) <= 0,
+        iteration=iteration,
+        max_iterations=state.get("max_iterations", config.MAX_ITERATIONS),
+        best_feasible=best is not None and best.validation.feasible,
+        score_history=list(state.get("score_history") or []),
+        weakest_block_history=list(state.get("weakest_block_history") or []),
+        proposed_action=reflection.proposed_action,
     )
 
-
-# --- Helpers: execution and scoring ---------------------------------------------------
-
-
-def _attempt_id(run_id: str, iteration: int) -> str:
-    """The engine's per-attempt run id, which is also its model filename."""
-    return f"{run_id}-i{int(iteration)}"
-
-
-def _ending_decision(state: NPState) -> Any:
-    """The decision the run ends with.
-
-    A run can reach `finalize` without the decide node (a fallback plan that is
-    itself rejected, a cancellation during setup, an exhausted retry budget).
-    Such a run gets an explicit forced stop, so its report never claims a
-    continue decision it did not act on.
-    """
-    from ..schemas import DecisionOutput
-
-    decision = state.get("decision")
-    if decision is not None and decision.decision in ("accept", "stop"):
-        return decision
-    reason = state.get("stop_requested")
-    rationale = (
-        "the run stopped because no further plan could be verified or executed; "
-        "the best completed attempt is kept"
-        if reason not in ("cancelled", "budget", "iteration_cap")
-        else f"the run stopped ({reason}) and keeps its best completed attempt"
-    )
-    return DecisionOutput(decision="stop", rationale=rationale, forced=True)
-
-
-def _is_better(candidate: BestAttempt, best: BestAttempt | None) -> bool:
-    """A feasible attempt beats an infeasible one; otherwise the higher CV wins."""
-    if best is None:
-        return True
-    if candidate.validation.feasible != best.validation.feasible:
-        return bool(candidate.validation.feasible)
-    return float(candidate.summary.cv_mean) > float(best.summary.cv_mean)
-
-
-# --- Helpers: records and logs --------------------------------------------------------
-
-
-def _iteration_log(state: NPState, decision: Any) -> IterationLog:
-    validation = state.get("last_validation")
-    summary = state.get("last_summary")
-    execution = state.get("last_execution")
-    reflection = state.get("reflection")
-    plan_spec = state.get("plan")
-    return IterationLog(
-        iteration=int(state.get("iteration") or 1),
-        plan_summary=plan_summary(plan_spec) if plan_spec is not None else {},
-        composite_score=float(validation.composite_score) if validation else 0.0,
-        accuracy_norm=float(validation.accuracy_norm) if validation else 0.0,
-        latency_norm=float(validation.latency_norm) if validation else 0.0,
-        interp_norm=float(validation.interp_norm) if validation else 0.0,
-        weakest_block=reflection.weakest_block if reflection is not None else "",
+    log = IterationLog(
+        iteration=iteration,
+        plan_summary=plan_summary(state["plan"]),
+        composite_score=validation.composite_score,
+        accuracy_norm=validation.accuracy_norm,
+        latency_norm=validation.latency_norm,
+        interp_norm=validation.interp_norm,
+        weakest_block=reflection.weakest_block,
         decision=decision.decision,
         decision_rationale=decision.rationale,
-        decision_forced=bool(decision.forced),
-        fallbacks=list(state.get("iteration_fallbacks") or []),
+        fallbacks=list(execution.fallbacks),
         verification_warnings=list(state.get("verification_warnings") or []),
-        signature=state.get("plan_signature") or "",
-        plan_source=state.get("plan_source") or "planner",
-        primary_metric=summary.primary_metric if summary is not None else "",
-        cv_mean=float(summary.cv_mean) if summary is not None else 0.0,
-        cv_std=float(summary.cv_std) if summary is not None else 0.0,
-        latency_ms_per_1k=float(summary.latency_ms_per_1k) if summary is not None else 0.0,
-        plan_adjustments=list(execution.plan_adjustments) if execution is not None else [],
+        signature=summary.signature,
+        plan_source=state.get("plan_source", "planner"),
+        primary_metric=attempt.primary_metric,
+        cv_mean=summary.cv_mean,
+        cv_std=summary.cv_std,
+        latency_ms_per_1k=attempt.resources.latency_ms_per_1k,
+        decision_forced=decision.forced,
+        plan_adjustments=list(execution.plan_adjustments),
         candidates=list(state.get("iteration_candidates") or []),
     )
+    return {
+        "iteration": iteration,
+        "iteration_logs": [log],
+        "decision": decision,
+        "previous_plan": state["plan"],
+        "last_reflection": reflection if decision.decision == "refine" else None,
+        "replan_requested": decision.decision == "replan",
+    }
 
 
-def _experiment_record(
-    state: NPState, *, final: bool = False, failed: bool = False, rationale: str | None = None
-):
-    """The run row for the experiment store, from the best or last attempt."""
-    best = state.get("best")
-    validation = best.validation if best is not None else state.get("last_validation")
-    summary = best.summary if best is not None else state.get("last_summary")
-    plan_spec = best.plan if best is not None else state.get("plan")
-    attempt = best.attempt if best is not None else state.get("last_attempt_result")
-    decision = state.get("decision")
-    reflection = state.get("reflection")
-    final_decision = decision.decision if decision is not None else ("stop" if failed else None)
-    if final and decision is not None:
-        final_decision = decision.decision
-    return ExperimentRecord(
-        run_id=str(state.get("run_id") or "unknown"),
-        dataset_name=str(state.get("dataset_name") or ""),
-        meta_features=dict(state.get("meta_features") or {}),
-        dataset_fingerprint=state.get("dataset_fingerprint"),
-        plan=plan_spec.model_dump(mode="json") if plan_spec is not None else {},
-        model_family=plan_spec.model_family if plan_spec is not None else None,
-        model_config=dict(attempt.best_params) if attempt is not None else {},
-        metrics=dict(validation.raw_metrics) if validation is not None else {},
-        cv_metrics=dict(state.get("last_cv_metrics") or {}),
-        composite_score=validation.composite_score if validation is not None else None,
-        accuracy_norm=validation.accuracy_norm if validation is not None else None,
-        latency_norm=validation.latency_norm if validation is not None else None,
-        interp_norm=validation.interp_norm if validation is not None else None,
-        primary_metric=summary.primary_metric if summary is not None else None,
-        latency_ms_per_1k=summary.latency_ms_per_1k if summary is not None else None,
-        weakest_block=reflection.weakest_block if reflection is not None else None,
-        final_decision=final_decision,
-        decision_rationale=rationale or (decision.rationale if decision is not None else None),
-        feasible=validation.feasible if validation is not None else None,
-        constraint_results=[
-            result.model_dump(mode="json")
-            for result in (validation.constraint_results if validation is not None else [])
-        ],
-        model_path=state.get("model_path") or state.get("last_model_path"),
+# --- end of run --------------------------------------------------------------
+
+
+def finalize(state: NPState, runtime: Runtime[RunContext]) -> dict:
+    """Score the best attempt — not merely the last — once on the holdout,
+    explain it, and build the report (audit G1, G7)."""
+    ctx = runtime.context
+    ctx.report("Saving final model and report")
+    run_id = state["run_id"]
+    prepared = resources.prepared_data(state)
+    pipeline = resources.best_pipeline(run_id)
+
+    holdout_metrics = holdout_evaluate(pipeline, prepared)
+
+    # Top features are part of every report, whatever the goal asked for.
+    ctx.report("Generating SHAP feature importance", "execute")
+    shap, _ = shap_summary(pipeline, prepared.X_train, prepared.X_train, seed=prepared.seed)
+
+    model_path = str(resources.model_path(run_id))
+    report = reporting.build_final_report(
+        state,
+        decision=state["decision"],
+        holdout_metrics=holdout_metrics,
+        model_path=model_path,
+        shap_summary=shap,
+        reproducibility=reporting.reproducibility_block(state),
     )
+    ctx.tracker.log_final(
+        pipeline=pipeline,
+        input_columns=_input_columns(prepared),
+        holdout=holdout_metrics,
+        report=report,
+    )
+    return {
+        "holdout_evaluations": state.get("holdout_evaluations", 0) + 1,
+        "model_path": model_path,
+        "final_metrics": holdout_metrics,
+        "final_report": report,
+    }
 
 
-def _final_model_path(iteration: int, state: NPState, ctx: RunContext) -> str:
-    """Save the best iteration's fitted model as ``runs/models/<run_id>.joblib``."""
-    run_id = str(state["run_id"])
-    source = ctx.models / f"{_attempt_id(run_id, iteration)}.joblib"
-    if not source.is_file() and state.get("last_model_path"):
-        candidate = Path(str(state["last_model_path"]))
-        if candidate.is_file() and int(state.get("iteration") or 0) == int(iteration):
-            source = candidate
-    if not source.is_file():
-        raise ExecutionError(
-            "the best attempt's fitted model was not found on disk",
-            details={"expected": str(source), "run_id": run_id},
-        )
-    target = ctx.models / f"{run_id}.joblib"
-    target.parent.mkdir(parents=True, exist_ok=True)
+def persist(state: NPState, runtime: Runtime[RunContext]) -> dict:
+    """Write the finalized run to experiment memory."""
+    ctx = runtime.context
+    df = resources.dataframe(state)
+    meta_features = extract_meta_features(df, state["requirement"].target_column).to_dict()
+    ctx.repo.save_run(reporting.finalized_record(state, meta_features))
+    ctx.repo.save_attempts(state["run_id"], list(state.get("attempts") or []))
+    ctx.repo.save_unsupported(state["run_id"], list(state.get("unsupported_recommendations") or []))
+    ctx.tracker.end("finalized")
+    resources.release_run(state["run_id"])
+    return {"status": "finalized"}
+
+
+def fail(state: NPState, runtime: Runtime[RunContext]) -> dict:
+    """Record the failure (audit G10). Bookkeeping errors here are logged
+    by the wrapper but never mask the original error."""
+    ctx = runtime.context
+    error = state.get("error") or "The run stopped without a usable plan."
+    ctx.report("Run failed", "agent")
+    failed_state = {**state, "error": error}
+    meta_features: dict = {}
     try:
-        shutil.copyfile(source, target)
-    except OSError as exc:  # pragma: no cover - filesystem failure
-        raise ExecutionError(
-            f"the best model could not be saved: {exc}", details={"path": str(target)}
-        ) from exc
-    return str(target)
-
-
-def _new_tracking_failures(state: NPState, ctx: RunContext) -> list[dict[str, str]]:
-    failures = ctx.tracker_failures()
-    recorded = len(state.get("tracking_failures") or [])
-    return failures[recorded:] if len(failures) > recorded else []
-
-
-def _dedupe_records(records: list[dict]) -> list[dict]:
-    seen: set[str] = set()
-    unique: list[dict] = []
-    for record in records:
-        key = repr(sorted((str(k), str(v)) for k, v in record.items()))
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(record)
-    return unique
-
-
-def _unique(values: list[str]) -> list[str]:
-    seen: set[str] = set()
-    unique: list[str] = []
-    for value in values:
-        text = str(value).strip()
-        if text and text not in seen:
-            seen.add(text)
-            unique.append(text)
-    return unique
-
-
-def _trim(text: Any, limit: int = 200) -> str:
-    value = str(text or "").strip()
-    return value if len(value) <= limit else value[: limit - 1] + "…"
-
-
+        df = resources.dataframe(state)
+        requirement = state.get("requirement")
+        target = requirement.target_column if requirement else None
+        meta_features = extract_meta_features(df, target if target in df.columns else None).to_dict()
+    except Exception:
+        pass
+    ctx.repo.save_run(reporting.failed_record(failed_state, meta_features))
+    ctx.repo.save_attempts(state["run_id"], list(state.get("attempts") or []))
+    ctx.repo.save_unsupported(state["run_id"], list(state.get("unsupported_recommendations") or []))
+    ctx.tracker.end("failed")
+    resources.release_run(state["run_id"])
+    return {"status": "failed", "error": error}
