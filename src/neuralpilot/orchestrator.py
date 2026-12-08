@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -242,7 +243,9 @@ class Orchestrator:
             raise ValueError(f"run '{run_id}' does not exist; call create_run first")
         return snapshot
 
-    def _config(self, run_id: str, values: dict | None = None) -> dict[str, Any]:
+    def _config(
+        self, run_id: str, values: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
         provided = (values or {}).get("max_iterations")
         iterations = max(int(provided or config.MAX_ITERATIONS), config.MAX_ITERATIONS)
         return {
@@ -251,7 +254,7 @@ class Orchestrator:
         }
 
     def _invoke(
-        self, payload: Any, run_id: str, values: dict | None = None
+        self, payload: Any, run_id: str, values: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
         result = self._graph.invoke(payload, self._config(run_id, values))
         return self._values(result)

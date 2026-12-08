@@ -77,7 +77,8 @@ class ExperimentTracker:
                 {"neuralpilot.run_id": str(run_id), **dict(tags or {})},
             )
         except Exception as exc:  # noqa: BLE001 - tracking must never fail a run
-            return self._fail("start_run", exc)
+            self._fail("start_run", exc)
+            return None
         self.log_params(created, params or {})
         for path in artifacts:
             self.log_artifact(created, path)
@@ -102,7 +103,8 @@ class ExperimentTracker:
         try:
             created = self._create(str(name), values)
         except Exception as exc:  # noqa: BLE001
-            return self._fail("start_candidate", exc)
+            self._fail("start_candidate", exc)
+            return None
         self.log_params(created, params or {})
         self.log_metrics(created, metrics or {})
         for path in artifacts:

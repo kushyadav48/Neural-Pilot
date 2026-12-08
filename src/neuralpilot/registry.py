@@ -22,7 +22,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from importlib import import_module
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from . import config
 from .errors import InvalidPlanError, UnsupportedComponentError
@@ -95,7 +95,7 @@ class ParamRule:
             if isinstance(value, bool) or not isinstance(value, expected):
                 label = "an integer" if self.kind == "int" else "a number"
                 return f"'{name}' must be {label}"
-            return self._bound_error(name, value)
+            return self._bound_error(name, cast("int | float", value))
         if self.kind == "str":
             return None if isinstance(value, str) else f"'{name}' must be a string"
         if value not in self.choices:
@@ -479,7 +479,9 @@ def component_names(category: Category) -> list[str]:
 
 
 def is_registered(category: Category, name: str | None) -> bool:
-    return bool(name) and name.strip() in _category_map(category)
+    if not name:
+        return False
+    return name.strip() in _category_map(category)
 
 
 def get_component(category: Category, name: str) -> ComponentSpec:

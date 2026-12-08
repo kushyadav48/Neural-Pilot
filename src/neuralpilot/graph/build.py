@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from pathlib import Path
 from typing import Any
 
@@ -196,7 +196,7 @@ def _route(
     stop: bool = False,
 ) -> None:
     """Attach a router, adding the shared ``fail`` (and optional stop) targets."""
-    targets: dict[str, str] = {name: name for name in continuing}
+    targets: dict[Hashable, str] = {name: name for name in continuing}
     targets["fail"] = "fail"
     if "end" in continuing:
         targets["end"] = END

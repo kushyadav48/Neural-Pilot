@@ -214,7 +214,7 @@ def split_dataset(
 
 def cross_validation_folds(
     y: pd.Series | Sequence[Any],
-    indices: Sequence[int],
+    indices: Sequence[int] | np.ndarray,
     spec: SplitSpec,
     *,
     problem_type: ProblemType,
@@ -282,7 +282,7 @@ def cross_validation_folds(
 
 def subsample_train_positions(
     y: pd.Series | Sequence[Any],
-    train_index: Sequence[int],
+    train_index: Sequence[int] | np.ndarray,
     *,
     max_rows: int | None,
     seed: int,

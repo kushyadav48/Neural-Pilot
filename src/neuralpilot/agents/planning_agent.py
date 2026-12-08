@@ -299,22 +299,26 @@ def _normalize(
         steps.append(step)
 
     features = []
-    for step in plan.feature_engineering:
-        if not registry.is_feature_engineering(step.name):
+    for feature_step in plan.feature_engineering:
+        if not registry.is_feature_engineering(feature_step.name):
             unsupported.append(
-                _record(iteration, step.name, "feature_engineering", alternative=None)
+                _record(iteration, feature_step.name, "feature_engineering", alternative=None)
             )
             notes.append(
-                f"'{step.name}' is not a registered feature-engineering operation; "
+                f"'{feature_step.name}' is not a registered feature-engineering operation; "
                 "the engine will skip it with a diagnostic"
             )
-            features.append(step)
+            features.append(feature_step)
             continue
-        params, problems = _valid_params("feature_engineering", step.name, step.params)
+        params, problems = _valid_params(
+            "feature_engineering", feature_step.name, feature_step.params
+        )
         if problems:
-            notes.extend(f"dropped from '{step.name}': {problem}" for problem in problems)
-            step = step.model_copy(update={"params": params})
-        features.append(step)
+            notes.extend(
+                f"dropped from '{feature_step.name}': {problem}" for problem in problems
+            )
+            feature_step = feature_step.model_copy(update={"params": params})
+        features.append(feature_step)
 
     if not registry.is_registered("model_family", plan.model_family):
         unsupported.append(

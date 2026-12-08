@@ -26,7 +26,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -233,14 +233,15 @@ def create_app(
     ) -> dict[str, Any]:
         store: DatasetStore = request.app.state.datasets
         try:
-            return await run_in_threadpool(store.save, file.filename, file.file)
+            record = await run_in_threadpool(store.save, file.filename, file.file)
         finally:
             await file.close()
+        return _public_dataset(record)
 
     @application.get("/api/datasets/{dataset_id}")
     def get_dataset(request: Request, dataset_id: str) -> dict[str, Any]:
         store: DatasetStore = request.app.state.datasets
-        return store.get(dataset_id)
+        return _public_dataset(store.get(dataset_id))
 
     # --- Runs ----------------------------------------------------------------
 
@@ -360,6 +361,11 @@ def create_app(
 # --- Route helpers -----------------------------------------------------------------
 
 
+def _public_dataset(record: dict[str, Any]) -> dict[str, Any]:
+    """The client-facing dataset record; the stored path stays server-side."""
+    return {key: value for key, value in record.items() if key != "path"}
+
+
 def _manager(request: Request) -> RunManager:
     return request.app.state.manager
 
@@ -432,7 +438,7 @@ def _iterations(value: int | None) -> int:
 
 def _fail(
     status: int, code: str, message: str, *, details: dict[str, Any] | None = None
-) -> None:
+) -> NoReturn:
     payload: dict[str, Any] = {"code": code, "message": message}
     if details:
         payload["details"] = details

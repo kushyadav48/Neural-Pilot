@@ -143,6 +143,28 @@ download. Every control calls the API. `tests/web/` covers uploads and rejection
 creation and limit validation, the full run → report → download path, live progress,
 SHAP, clarification, cancellation and retry, all offline.
 
+**Phase 9 — end-to-end audit and hardening.** `tests/e2e/` drives the whole product with a
+scripted LLM caller: CSV upload → profiling → requirement → planning → verification →
+execution → evaluation → reflection → decision → final report, for both classification and
+regression. It covers the edge cases (empty/invalid CSV, missing target, missing values,
+imbalance, high cardinality, tiny and large datasets, unsupported components, LLM timeouts,
+invalid structured output, training failures, cancellation, interrupted execution and
+resume), the reliability invariants (determinism, no target or target-copy leakage, holdout
+disjointness, fitted statistics from training rows only, experiment and artifact
+persistence, checkpoint recovery, secure file handling, API validation) and performance
+budgets. `scripts/audit_performance.py` measures profiling, training, HPO and inference on a
+synthetic 5,000-row dataset, and `docs/AUDIT_REPORT.md` records the measured results.
+
+## Documentation
+
+| Document | Contents |
+| --- | --- |
+| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | Reference analysis, modules, contracts, storage layout, evaluation protocol |
+| [docs/AGENT_WORKFLOW.md](./docs/AGENT_WORKFLOW.md) | The four agents, graph nodes, routing, decision rules and recovery |
+| [docs/API.md](./docs/API.md) | Every HTTP endpoint, its payloads, statuses and error envelope |
+| [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md) | Configuration problems, LLM failures, run recovery, test issues |
+| [docs/AUDIT_REPORT.md](./docs/AUDIT_REPORT.md) | Phase 9 audit: scope, measured results, limitations, remaining issues |
+
 ## Prerequisites
 
 Install [uv](https://docs.astral.sh/uv/). The project targets Python 3.12 (`requires-python
@@ -164,8 +186,15 @@ cp .env.copy .env
 # Run the test suite (no network, no token).
 uv run pytest
 
-# Lint.
+# Lint and type checks.
 uv run ruff check .
+uv run mypy
+
+# The end-to-end audit suite (drives the real graph and engine with a scripted LLM).
+uv run pytest tests/e2e
+
+# Measure profiling, training, HPO and inference time on a synthetic dataset.
+uv run python scripts/audit_performance.py
 
 # Start the app.
 uv run neuralpilot
@@ -223,8 +252,9 @@ src/neuralpilot/
   validation/       constraint checks and the validation report
   accounts/         users, sessions, run ownership
   web/              FastAPI app and the vanilla-JS console
-tests/              offline pytest suite (engine/, graph/, fixtures/)
-docs/               architecture reference
+tests/              offline pytest suite (engine/, graph/, web/, e2e/, fixtures/)
+scripts/            operational scripts (performance audit)
+docs/               architecture, agent workflow, API, troubleshooting, audit report
 data/               uploaded datasets (git-ignored)
 runs/               sqlite stores, models, MLflow, knowledge index (git-ignored)
 ```

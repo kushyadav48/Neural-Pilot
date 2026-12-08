@@ -20,7 +20,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal, cast
 
 import optuna
 from optuna.samplers import RandomSampler, TPESampler
@@ -136,7 +136,7 @@ def optimize(
         else TPESampler(seed=int(seed), n_startup_trials=min(5, capped))
     )
     study = optuna.create_study(
-        direction=direction,
+        direction=cast('Literal["minimize", "maximize"]', direction),
         sampler=sampler,
         study_name=f"neuralpilot-{family.lower()}-{seed}",
     )
@@ -233,7 +233,7 @@ def _suggest(trial: optuna.Trial, name: str, rule: registry.ParamRule) -> Any:
             if not options:
                 return None
             chosen = trial.suggest_categorical(name, [*options, _NULLABLE_CATEGORICAL])
-            return None if chosen == _NULLABLE_CATEGORICAL else int(chosen)
+            return None if chosen == _NULLABLE_CATEGORICAL else int(cast("int | float", chosen))
         if name in _INT_CHOICES:
             options = [value for value in _INT_CHOICES[name] if _within(value, rule)]
             return trial.suggest_categorical(name, options)
@@ -246,20 +246,20 @@ def _suggest(trial: optuna.Trial, name: str, rule: registry.ParamRule) -> Any:
         return int(trial.suggest_int(name, low, high))
     if rule.kind in ("float", "number"):
         if name in _UNIT_FLOAT:
-            low = max(rule.minimum or 0.5, 0.5)
-            high = min(rule.maximum or 1.0, 1.0)
-            return float(trial.suggest_float(name, low, high))
+            unit_low = max(rule.minimum or 0.5, 0.5)
+            unit_high = min(rule.maximum or 1.0, 1.0)
+            return float(trial.suggest_float(name, unit_low, unit_high))
         if name in _LOG_FLOAT:
             default_low, default_high = _LOG_FLOAT[name]
-            low = max(rule.minimum if rule.minimum is not None else default_low, 1e-6)
+            log_low = max(rule.minimum if rule.minimum is not None else default_low, 1e-6)
             maximum = rule.maximum if rule.maximum is not None else default_high
-            high = min(maximum, default_high * 100)
-            return float(trial.suggest_float(name, low, high, log=True))
-        low = rule.minimum if rule.minimum is not None else 0.0
-        high = rule.maximum if rule.maximum is not None else max(low + 1.0, 1.0)
-        if rule.exclusive_minimum and low <= 0:
-            low = 1e-3
-        return float(trial.suggest_float(name, low, high))
+            log_high = min(maximum, default_high * 100)
+            return float(trial.suggest_float(name, log_low, log_high, log=True))
+        float_low = rule.minimum if rule.minimum is not None else 0.0
+        float_high = rule.maximum if rule.maximum is not None else max(float_low + 1.0, 1.0)
+        if rule.exclusive_minimum and float_low <= 0:
+            float_low = 1e-3
+        return float(trial.suggest_float(name, float_low, float_high))
     return None
 
 

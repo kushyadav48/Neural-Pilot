@@ -255,8 +255,9 @@ class RunManager:
     def list_runs(self, *, limit: int = 40) -> list[dict[str, Any]]:
         """Run summaries for the rail, newest first."""
         records: list[dict[str, Any]] = []
+        paths: list[Path]
         try:
-            paths = self._meta_dir.glob("*.json")
+            paths = list(self._meta_dir.glob("*.json"))
         except OSError:
             paths = []
         for path in paths:

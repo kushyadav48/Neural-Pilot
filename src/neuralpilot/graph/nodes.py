@@ -22,7 +22,7 @@ import os
 import shutil
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from langgraph.types import interrupt
 
@@ -298,7 +298,7 @@ def prepare(state: NPState, ctx: RunContext) -> dict:
     ).to_dict()
     n_unique = categorical_cardinality(loaded.frame, requirement.target_column)
     split = SplitSpec(
-        strategy=_split_strategy(requirement),
+        strategy=cast(Any, _split_strategy(requirement)),
         test_size=config.HOLDOUT_FRACTION,
         n_folds=config.CV_FOLDS,
         seed=int(state.get("seed") or config.SEED),
@@ -388,7 +388,7 @@ def start_iteration(state: NPState, ctx: RunContext) -> dict:
             "status": "running",
         }
     )
-    advanced = {**state, "iteration": iteration}
+    advanced = cast(NPState, {**state, "iteration": iteration})
     cap = _stop(advanced, ctx, "iteration_cap")
     if cap is not None:
         updates.update(cap)
@@ -489,10 +489,11 @@ def verify_plan(state: NPState, ctx: RunContext) -> dict:
     frame = ctx.resources.frame(
         state["dataset_path"], fingerprint=state.get("dataset_fingerprint")
     )
+    cardinality = state.get("categorical_cardinality")
     n_unique = int(
-        state.get("categorical_cardinality")
-        if state.get("categorical_cardinality") is not None
-        else categorical_cardinality(frame, requirement.target_column)
+        cardinality if cardinality is not None else categorical_cardinality(
+            frame, requirement.target_column
+        )
     )
     verification = check_plan(
         candidate,
@@ -764,11 +765,12 @@ def record(state: NPState, ctx: RunContext) -> dict:
         },
         step=int(state.get("iteration") or 1),
     )
-    if state.get("last_model_path"):
-        tracker.log_artifact(mlflow_id, state["last_model_path"])
+    model_path = state.get("last_model_path")
+    if model_path:
+        tracker.log_artifact(mlflow_id, model_path)
 
     try:
-        ctx.store.save(_experiment_record({**state, **updates}))
+        ctx.store.save(_experiment_record(cast(NPState, {**state, **updates})))
     except Exception as exc:  # noqa: BLE001 - a store failure is recorded, not fatal
         message = f"{type(exc).__name__}: {exc}"
         return {

@@ -125,7 +125,8 @@ def _huggingface_model(settings: config.LLMConfig) -> Any:
     from langchain_huggingface import ChatHuggingFace, HuggingFaceEndpoint
 
     provider = settings.provider if settings.provider not in (None, "", "auto") else None
-    endpoint = HuggingFaceEndpoint(
+    # The published stub requires the legacy `model` alias instead of `repo_id`.
+    endpoint = HuggingFaceEndpoint(  # type: ignore[call-arg]
         repo_id=settings.model,
         task="text-generation",
         provider=provider,

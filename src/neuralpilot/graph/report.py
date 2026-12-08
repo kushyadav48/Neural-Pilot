@@ -13,7 +13,7 @@ validated before it is written to the experiment store or the report file.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 from .. import provenance
 from ..schemas import (
@@ -101,11 +101,7 @@ def build_final_report(state: Mapping[str, Any], *, model_path: str) -> FinalRep
         agent_decisions=list(state.get("agent_decisions") or []),
         fallbacks=_iteration_fallbacks(logs),
         mlflow_run_id=state.get("mlflow_run_id"),
-        shap_summary=(
-            state.get("last_execution").shap_summary
-            if state.get("last_execution") is not None
-            else None
-        ),
+        shap_summary=getattr(state.get("last_execution"), "shap_summary", None),
         assumptions=_unique(
             [
                 *requirement.assumptions,
@@ -113,7 +109,7 @@ def build_final_report(state: Mapping[str, Any], *, model_path: str) -> FinalRep
             ]
         ),
         data=dict(state.get("data_summary") or {}),
-        final_decision=final_decision,
+        final_decision=cast(Any, final_decision),
         final_decision_rationale=rationale,
         final_decision_forced=forced,
         run_history=[RunHistoryEntry.from_log(log) for log in logs],

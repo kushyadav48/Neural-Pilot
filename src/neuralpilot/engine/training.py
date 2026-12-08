@@ -148,9 +148,12 @@ def train_tuned(
 def measure_peak_rss_mb() -> float | None:
     """Process peak resident memory when the platform exposes it."""
     try:
-        import resource
+        import resource  # POSIX only; typeshed hides it on Windows.
 
-        usage = resource.getrusage(resource.RUSAGE_SELF)
+        # ``resource`` is typed by typeshed for POSIX only, so the members are
+        # invisible to a platform-agnostic type check.
+        getrusage = getattr(resource, "getrusage")  # noqa: B009
+        usage = getrusage(getattr(resource, "RUSAGE_SELF"))  # noqa: B009
         # Linux reports KiB, macOS reports bytes.
         divisor = 1024 * 1024 if usage.ru_maxrss > 10_000_000 else 1024
         return float(usage.ru_maxrss / divisor)

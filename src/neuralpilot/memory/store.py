@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .. import config
 from ..errors import RepositoryError
@@ -462,7 +462,7 @@ def _decision(value: Any) -> Decision:
     text = str(value)
     if text not in ("accept", "refine", "replan", "stop"):  # pragma: no cover - guarded write
         raise RepositoryError(f"stored decision '{text}' is not a valid outcome")
-    return text
+    return cast(Decision, text)
 
 
 def _plain(item: Any) -> Any:

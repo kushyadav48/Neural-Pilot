@@ -101,9 +101,11 @@ class GuardedPolynomialFeatures(BaseEstimator, TransformerMixin):
 class ClampedSelectKBest(SelectKBest):
     """SelectKBest that clamps ``k`` to the number of available features."""
 
+    k: Any
+
     def fit(self, X, y=None):  # noqa: N803 - sklearn convention
-        requested = self.k
-        effective = requested
+        requested: Any = self.k
+        effective: Any = requested
         if isinstance(requested, (int, np.integer)):
             width = int(check_array(X, accept_sparse=True, dtype=None).shape[1])
             effective = min(int(requested), width)
@@ -124,8 +126,10 @@ class ClampedPCA(PCA):
     but the last), so both entry points clamp the same way.
     """
 
+    n_components: Any
+
     def fit(self, X, y=None):  # noqa: N803 - sklearn convention
-        requested = self.n_components
+        requested: Any = self.n_components
         self.n_components = _clamped_components(requested, X)
         try:
             super().fit(X, y)
